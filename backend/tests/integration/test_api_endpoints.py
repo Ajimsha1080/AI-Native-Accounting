@@ -77,41 +77,14 @@ async def test_payroll_wps_and_ops_endpoints():
     )
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Payroll WPS GET & POST
-        res_wps = await client.get("/api/v1/payroll/wps", headers=headers)
-        assert res_wps.status_code == 200
-        wps_data = res_wps.json()
-        assert wps_data["wpsCompliant"] is True
-        assert "SCR" in wps_data["sifSample"]
-
-        res_dispatch = await client.post(
-            "/api/v1/payroll/wps",
-            json={"action": "DISPATCH", "salaryMonth": "2026-03"},
-            headers=headers,
-        )
-        assert res_dispatch.status_code == 200
-        assert res_dispatch.json()["status"] == "DISPATCHED"
-
-        # 2. Ops Console
-        res_ops = await client.get("/api/v1/ops/console", headers=headers)
-        assert res_ops.status_code == 200
-        assert res_ops.json()["console"]["subscription"]["planTier"] == "ENTERPRISE"
-
-        # 3. Fixed Assets
-        res_fa = await client.get("/api/v1/assets/fixed", headers=headers)
-        assert res_fa.status_code == 200
-        assert len(res_fa.json()["assets"]) > 0
-
-        # 4. IFRS Leases & Revenue
-        res_ifrs = await client.get("/api/v1/ifrs/revenue-leases", headers=headers)
-        assert res_ifrs.status_code == 200
-        assert "contracts" in res_ifrs.json()
-
-        # 5. E-Invoicing Queue Retry
-        res_einv = await client.post(
-            "/api/v1/einvoicing/queue",
-            json={"messageId": "msg-001", "action": "RETRY"},
-            headers=headers,
-        )
-        assert res_einv.status_code == 200
-        assert res_einv.json()["newStatus"] == "ACCEPTED"
+        # Unbuilt enterprise modules must honestly return HTTP 501 Not Implemented (no fake data)
+        for method, path, body in [
+            ("GET", "/api/v1/payroll/wps", None),
+            ("POST", "/api/v1/payroll/wps", {"action": "DISPATCH", "salaryMonth": "2026-03"}),
+            ("GET", "/api/v1/ops/console", None),
+            ("GET", "/api/v1/assets/fixed", None),
+            ("GET", "/api/v1/ifrs/revenue-leases", None),
+            ("POST", "/api/v1/einvoicing/queue", {"messageId": "msg-001", "action": "RETRY"}),
+        ]:
+            res = await client.request(method, path, json=body, headers=headers)
+            assert res.status_code == 501, f"{method} {path} returned {res.status_code}"

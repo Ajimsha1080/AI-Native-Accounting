@@ -50,9 +50,6 @@ from app.schemas.operations import (
 
 router = APIRouter(tags=["Operations & Modules"])
 
-_close_step_overrides: dict[tuple[uuid.UUID, int], str] = {}
-_sandbox_mode: bool = False
-
 
 # -----------------------------------------------------------------------------
 # Phase 2 Helpers: Entity, Account & GL Posting for Invoices / Bills
@@ -953,32 +950,12 @@ async def list_reconciliation(
         for jl, entry_num, entry_dt, memo in j_lines
     ]
 
-    suggestions = []
-    if statements and ledger_txns:
-        suggestions.append(
-            {
-                "id": "sug-001",
-                "statementLineId": statements[0]["id"],
-                "ledgerLineId": ledger_txns[0]["id"],
-                "confidence": 0.98,
-                "explanationEn": "Exact amount match and matching counterparty description",
-                "explanationAr": "تطابق تام في المبلغ مع تطابق البيان المصرفي",
-                "matchType": "EXACT_AMOUNT_MATCH",
-                "varianceFils": "0",
-            }
-        )
-
     return {
-        "accountName": "Emirates NBD - Corporate Operating (AED)",
-        "iban": "AE290331234567890123456",
         "currency": "AED",
-        "bankBalanceMinorUnits": "184500000",
-        "ledgerBalanceMinorUnits": "184500000",
-        "differenceMinorUnits": "0",
         "statements": statements,
         "statementLines": statements,
         "ledgerTransactions": ledger_txns,
-        "suggestions": suggestions,
+        "suggestions": [],
         "matchedCount": len([l for l in lines if l.is_reconciled or l.status != "UNMATCHED"]),
         "unmatchedCount": len(
             [l for l in lines if not l.is_reconciled and l.status == "UNMATCHED"]
@@ -1549,66 +1526,10 @@ async def execute_close_action(
     return {"success": True, "action": req.action, "status": "COMPLETED"}
 
 
-# 6. Payroll & WPS
+# 6. Payroll & WPS (Coming soon)
 @router.get("/payroll/wps")
 async def get_payroll_wps(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
-    sample_employees = [
-        {
-            "id": "emp-001",
-            "employeeName": "Tariq Al-Mansoor",
-            "person_id": "784198512345671",
-            "agent_code": "CBUAE001",
-            "iban": "AE290331234567890123456",
-            "fixed_salary_fils": 1500000,
-            "total_salary_fils": 1500000,
-            "fixedSalaryBase": "1500000",
-            "netSalaryBase": "1500000",
-            "eosgAccruedBase": "125000",
-            "start_date": "2026-03-01",
-            "end_date": "2026-03-31",
-        },
-        {
-            "id": "emp-002",
-            "employeeName": "Fatima Al-Zahra",
-            "person_id": "784199012345672",
-            "agent_code": "CBUAE001",
-            "iban": "AE290331234567890123457",
-            "fixed_salary_fils": 2200000,
-            "total_salary_fils": 2200000,
-            "fixedSalaryBase": "2200000",
-            "netSalaryBase": "2200000",
-            "eosgAccruedBase": "183333",
-            "start_date": "2026-03-01",
-            "end_date": "2026-03-31",
-        },
-    ]
-    sif_content = generate_wps_sif_file(
-        employer_routing_code="CBUAE001",
-        employer_crn="MOHRE-DXB-9871",
-        salary_month="2026-03",
-        employees=sample_employees,
-    )
-    payroll_runs = [
-        {
-            "id": "run-2026-03",
-            "periodYear": 2026,
-            "periodMonth": 3,
-            "status": "APPROVED",
-            "totalEmployees": len(sample_employees),
-            "totalFixedSalaryBase": "3700000",
-            "totalVariableSalaryBase": "0",
-            "totalPayrollBase": "3700000",
-            "sifFileName": "MOHRE_SIF_202603.sif",
-            "employees": sample_employees,
-        }
-    ]
-    return {
-        "employees": sample_employees,
-        "payrollRuns": payroll_runs,
-        "sifSample": sif_content,
-        "wpsCompliant": True,
-        "statutoryAuthority": "UAE Federal Decree-Law No. 33 of 2021",
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: WPS payroll module")
 
 
 @router.post("/payroll/wps")
@@ -1616,31 +1537,7 @@ async def dispatch_payroll_wps(
     req: WpsRequest,
     claims: dict[str, Any] = Depends(require_permission(Permission.PAYROLL_RUN)),
 ):
-    sample_employees = [
-        {
-            "person_id": "784198512345671",
-            "agent_code": req.employerRoutingCode,
-            "iban": "AE290331234567890123456",
-            "fixed_salary_fils": 1500000,
-            "total_salary_fils": 1500000,
-            "start_date": "2026-03-01",
-            "end_date": "2026-03-31",
-        }
-    ]
-    sif_content = generate_wps_sif_file(
-        employer_routing_code=req.employerRoutingCode,
-        employer_crn=req.employerCrn,
-        salary_month=req.salaryMonth,
-        employees=sample_employees,
-    )
-    return {
-        "success": True,
-        "status": "DISPATCHED",
-        "salaryMonth": req.salaryMonth,
-        "sifContent": sif_content,
-        "totalEmployees": 1,
-        "totalSalaryFils": 1500000,
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: WPS payroll module")
 
 
 # 7. AI Proposals & Governance
@@ -1690,34 +1587,6 @@ async def list_ai_proposals(
             },
         }
         for p in proposals
-    ] or [
-        {
-            "id": "prop-001",
-            "type": "TAX_REVERSE_CHARGE",
-            "titleEn": "Reverse Charge Tax Adjustment on AWS Cloud Services",
-            "titleAr": "تطبيق الاحتساب العكسي على خدمات الحوسبة السحابية (أمازون)",
-            "sourceEvent": "SUPPLIER_INVOICE_INGESTION",
-            "targetEntity": "Al Noor Holding LLC",
-            "category": "TAX_ADJUSTMENT",
-            "confidenceScore": 0.98,
-            "status": "PENDING_REVIEW",
-            "legalBasis": "UAE Federal Decree-Law No. 8 of 2017 Article 48 (Reverse Charge Mechanism)",
-            "logicExplanationEn": "Supplier is non-resident without UAE TRN. Cross-border B2B electronic supply requires 5% RCM output & input offset.",
-            "logicExplanationAr": "المورد غير مقيم ولا يحمل رقماً ضريبياً محلياً. التوريدات الإلكترونية عبر الحدود تتطلب احتساب ضريبة المخرجات والمدخلات بنسبة 5%.",
-            "proposedJournal": {
-                "debitAccount": "1300 - Input VAT Recoverable",
-                "creditAccount": "2110 - Output VAT Payable",
-                "amountMinorUnits": "25000",
-            },
-            "costMetrics": {
-                "promptTokens": 1120,
-                "completionTokens": 380,
-                "totalTokens": 1500,
-                "estimatedCostAedMinorUnits": "18",
-                "executionLatencyMs": 410,
-                "model": "gemini-1.5-pro",
-            },
-        }
     ]
 
     return {
@@ -1842,36 +1711,12 @@ async def list_audit_logs(
     }
 
 
-# 9. E-Invoicing Queue
+# 9. E-Invoicing Queue (Coming soon until Phase 5 PINT-AE)
 @router.get("/einvoicing/queue")
 async def list_einvoicing_queue(
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
-    db: AsyncSession = Depends(get_tenant_db),
 ):
-    tenant_uuid = uuid.UUID(claims["tenant_id"])
-    stmt = (
-        select(Invoice).where(Invoice.tenant_id == tenant_uuid).order_by(desc(Invoice.issue_date))
-    )
-    res = await db.execute(stmt)
-    invoices = res.scalars().all()
-    return {
-        "messages": [
-            {
-                "id": str(i.id),
-                "invoiceId": str(i.id),
-                "invoiceNumber": i.invoice_number,
-                "totalBase": str(i.total_fils),
-                "messageType": "INVOICE",
-                "transmissionStatus": i.einvoice_status,
-                "aspTrackingId": f"ASP-{str(i.id)[:8]}",
-                "clearanceReference": f"FTA-CLR-{str(i.id)[:12]}",
-                "createdAt": i.created_at.isoformat(),
-                "customerNameEn": i.customer_name or "Al-Futtaim Technologies LLC",
-                "customer": i.customer_name or "Al-Futtaim Technologies LLC",
-            }
-            for i in invoices
-        ]
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: UAE PINT-AE e-invoicing")
 
 
 @router.post("/einvoicing/queue")
@@ -1879,41 +1724,13 @@ async def retry_einvoice(
     req: EInvoiceActionRequest,
     claims: dict[str, Any] = Depends(require_permission(Permission.VAT_FILE)),
 ):
-    return {
-        "success": True,
-        "messageId": req.messageId,
-        "newStatus": "ACCEPTED",
-        "clearanceReference": f"FTA-CLR-{uuid.uuid4().hex[:12].upper()}",
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: UAE PINT-AE e-invoicing")
 
 
-# 10. Fixed Assets
+# 10. Fixed Assets (Coming soon)
 @router.get("/assets/fixed")
 async def list_fixed_assets(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
-    sample_assets = [
-        {
-            "id": "fa-001",
-            "assetNumber": "AST-2026-001",
-            "nameEn": "Enterprise Compute Cluster - Dubai DC",
-            "acquisitionDate": "2025-01-01",
-            "acquisitionCostBase": "12000000",
-            "usefulLifeMonths": 36,
-            "salvageValueBase": "0",
-            "accumulatedDepreciationBase": "4000000",
-            "netBookValueBase": "8000000",
-            "schedules": [
-                {
-                    "id": "sch-001",
-                    "periodDate": "2026-03-31",
-                    "depreciationAmountBase": "333333",
-                    "accumulatedBase": "4333333",
-                    "netBookValueBase": "7666667",
-                    "isPosted": True,
-                }
-            ],
-        }
-    ]
-    return {"assets": sample_assets}
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Fixed assets module")
 
 
 @router.post("/assets/fixed")
@@ -1921,41 +1738,13 @@ async def post_depreciation(
     req: FixedAssetPostRequest,
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
 ):
-    return {
-        "success": True,
-        "assetId": req.assetId,
-        "depreciationAmountBase": str(req.amountBase),
-        "status": "POSTED",
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Fixed assets module")
 
 
-# 11. Ops Console
+# 11. Ops Console (Coming soon)
 @router.get("/ops/console")
 async def get_ops_console(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
-    return {
-        "console": {
-            "tenantId": claims["tenant_id"],
-            "subscription": {
-                "planTier": "ENTERPRISE",
-                "isSandbox": _sandbox_mode,
-                "maxEntities": 25,
-                "maxMonthlyInvoices": 50000,
-                "billingCycleStart": "2026-01-01",
-                "billingCycleEnd": "2026-12-31",
-                "status": "ACTIVE",
-            },
-            "usageHistory": [
-                {
-                    "periodMonth": "2026-03",
-                    "invoicesCreated": 142,
-                    "aiTokensConsumed": 48200,
-                    "apiCallsCount": 1850,
-                    "wpsTransmissionsCount": 2,
-                    "updatedAt": datetime.now(UTC).isoformat(),
-                }
-            ],
-        }
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Platform operations console")
 
 
 @router.post("/ops/console")
@@ -1963,129 +1752,27 @@ async def post_ops_console(
     req: OpsConsoleRequest,
     claims: dict[str, Any] = Depends(require_permission(Permission.BILLING_ADMIN)),
 ):
-    global _sandbox_mode
-    _sandbox_mode = req.isSandbox
-    return {"success": True, "isSandbox": _sandbox_mode}
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Platform operations console")
 
 
-# 12. Multi-Book Consolidation
+# 12. Multi-Book Consolidation (Coming soon)
 @router.get("/consolidation/multibook")
 async def get_consolidation_multibook(
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
-    db: AsyncSession = Depends(get_tenant_db),
 ):
-    tenant_uuid = uuid.UUID(claims["tenant_id"])
-    stmt = select(LegalEntity).where(LegalEntity.tenant_id == tenant_uuid)
-    res = await db.execute(stmt)
-    entities = res.scalars().all()
-
-    return {
-        "frameworks": [
-            {
-                "id": "IFRS_10_CONSOLIDATED",
-                "name": "IFRS 10 Consolidated Group Financials",
-                "standard": "IFRS",
-                "status": "BALANCED",
-            },
-            {
-                "id": "UAE_STATUTORY_TAX",
-                "name": "UAE Corporate Tax Statutory Book (FDL 47)",
-                "standard": "LOCAL_GAAP",
-                "status": "ACTIVE",
-            },
-            {
-                "id": "MANAGEMENT_SECONDARY",
-                "name": "Management Internal Book (Multi-Currency)",
-                "standard": "INTERNAL",
-                "status": "ACTIVE",
-            },
-        ],
-        "entities": [
-            {
-                "entityId": str(e.id),
-                "nameEn": e.legal_name_en,
-                "nameAr": e.legal_name_ar,
-                "currency": e.base_currency,
-                "jurisdictionType": e.jurisdiction_type,
-            }
-            for e in entities
-        ],
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Multi-book consolidation")
 
 
-# 13. IFRS Revenue & Leases
+# 13. IFRS Revenue & Leases (Coming soon)
 @router.get("/ifrs/revenue-leases")
 async def get_ifrs_revenue_leases(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
-    contracts = [
-        {
-            "id": "cnt-001",
-            "contractNumber": "IFRS15-2026-01",
-            "contractName": "Cloud Accounting Enterprise SLA - Dubai Holding",
-            "startDate": "2026-01-01",
-            "endDate": "2026-12-31",
-            "totalValueBase": "36000000",
-            "recognizedBase": "9000000",
-            "deferredBase": "27000000",
-            "status": "ACTIVE",
-            "customerNameEn": "Dubai Holding LLC",
-        }
-    ]
-    leases = [
-        {
-            "id": "lease-001",
-            "contractNumber": "IFRS16-2026-HQ",
-            "commencementDate": "2026-01-01",
-            "leaseTermMonths": 60,
-            "monthlyPaymentBase": "5000000",
-            "discountRateBps": 475,
-            "rouAssetBase": "268000000",
-            "leaseLiabilityBase": "268000000",
-        }
-    ]
-    return {
-        "contracts": contracts,
-        "leases": leases,
-        "ifrs16": leases,
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: IFRS 15/16 module")
 
 
-# 14. Customers & Payments
+# 14. Customers & Payments (Coming soon)
 @router.get("/customers/payments")
 async def list_payments(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
-    return {
-        "payments": [
-            {
-                "id": "pay-001",
-                "paymentNumber": "RCP-2026-0001",
-                "paymentType": "INBOUND_CUSTOMER",
-                "paymentDate": "2026-03-12",
-                "amountBase": "2625000",
-                "currency": "AED",
-                "partnerNameEn": "Dubai Holding LLC",
-                "partnerNameAr": "دبي القابضة ش.ذ.م.م",
-                "status": "ALLOCATED",
-                "allocation": {
-                    "invoiceNumber": "INV-2026-001",
-                    "allocatedAmount": "2625000",
-                },
-            },
-            {
-                "id": "pay-002",
-                "paymentNumber": "PAY-2026-0001",
-                "paymentType": "OUTBOUND_VENDOR",
-                "paymentDate": "2026-03-15",
-                "amountBase": "1500000",
-                "currency": "AED",
-                "partnerNameEn": "Emirates Telecommunications",
-                "partnerNameAr": "مؤسسة الإمارات للاتصالات",
-                "status": "ALLOCATED",
-                "allocation": {
-                    "invoiceNumber": "BILL-2026-001",
-                    "allocatedAmount": "1500000",
-                },
-            },
-        ]
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Payments allocation module")
 
 
 @router.post("/customers/payments")
@@ -2093,33 +1780,13 @@ async def create_payment(
     req: CreatePaymentRequest,
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
 ):
-    return {
-        "success": True,
-        "paymentId": f"pay-{uuid.uuid4().hex[:8]}",
-        "paymentNumber": req.paymentNumber or f"PAY-{datetime.now(UTC).strftime('%Y%m%d%H%M')}",
-        "amountBase": str(req.amountBase),
-        "status": "COMPLETED",
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Payments allocation module")
 
 
-_migration_imports: list[dict[str, Any]] = [
-    {
-        "id": "imp-001",
-        "sourceSystem": "ORACLE_NETSUITE",
-        "importType": "CHART_OF_ACCOUNTS",
-        "filename": "netsuite_coa_2026.csv",
-        "status": "COMPLETED",
-        "recordsImported": 128,
-        "recordsFailed": 0,
-        "createdAt": "2026-01-10T08:00:00Z",
-    }
-]
-
-
-# 15. Onboarding & Migration
+# 15. Onboarding & Migration (Coming soon)
 @router.get("/onboarding/import")
 async def list_imports(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
-    return {"imports": _migration_imports}
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Data migration import")
 
 
 @router.post("/onboarding/import")
@@ -2127,92 +1794,13 @@ async def execute_import(
     req: ImportMigrationRequest,
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
 ):
-    record_count = len(req.accounts) if req.accounts else 10
-    new_imp = {
-        "id": f"imp-{uuid.uuid4().hex[:6]}",
-        "sourceSystem": req.sourceSystem,
-        "importType": "CHART_OF_ACCOUNTS",
-        "filename": req.filename or f"{req.sourceSystem.lower()}_migration_batch.csv",
-        "recordsImported": record_count,
-        "recordsFailed": 0,
-        "status": "COMPLETED",
-        "createdAt": datetime.now(UTC).isoformat(),
-    }
-    _migration_imports.insert(0, new_imp)
-    return {
-        "success": True,
-        "importId": new_imp["id"],
-        "sourceSystem": req.sourceSystem,
-        "recordsImported": record_count,
-        "recordsFailed": 0,
-        "status": "COMPLETED",
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Data migration import")
 
 
-# 16. Auditor Workspace
+# 16. Auditor Workspace (Coming soon)
 @router.get("/auditor/workspace")
 async def get_auditor_workspace(
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
-    db: AsyncSession = Depends(get_tenant_db),
 ):
-    tenant_uuid = uuid.UUID(claims["tenant_id"])
-    stmt_p = (
-        select(AccountingPeriod)
-        .where(AccountingPeriod.tenant_id == tenant_uuid)
-        .order_by(desc(AccountingPeriod.start_date))
-    )
-    res_p = await db.execute(stmt_p)
-    periods = res_p.scalars().all()
-
-    auditor_workspace = {
-        "taxAuditFile": {
-            "ftaAuditFormatVersion": "FTA Tax Audit File (FAF v1.0.0)",
-            "nonRepudiationHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "statutoryFramework": "UAE Federal Decree-Law No. (8) of 2017 on Value Added Tax & Corporate Tax Law No. 47",
-            "auditPeriod": "FY 2026 - Q1",
-            "statutoryAuthority": "UAE Federal Tax Authority",
-        },
-        "auditSamples": [
-            {
-                "id": "samp-001",
-                "entryNumber": "JV-2026-0001",
-                "entryDate": "2026-03-01",
-                "narration": "Commercial Lease Amortization & Service Charge - IFRS 16",
-                "createdByUser": "ajimshaptm16@gmail.com",
-                "isPosted": True,
-            },
-            {
-                "id": "samp-002",
-                "entryNumber": "JV-2026-0002",
-                "entryDate": "2026-03-15",
-                "narration": "Cloud Accounting Enterprise SLA Invoicing - Tax Invoice AE-INV-2026-001",
-                "createdByUser": "ajimshaptm16@gmail.com",
-                "isPosted": True,
-            },
-            {
-                "id": "samp-003",
-                "entryNumber": "JV-2026-0003",
-                "entryDate": "2026-03-25",
-                "narration": "WPS Payroll Batch Execution - Al-Noor Group March 2026",
-                "createdByUser": "ajimshaptm16@gmail.com",
-                "isPosted": True,
-            },
-        ],
-    }
-
-    return {
-        "periods": [
-            {
-                "id": str(p.id),
-                "name": p.period_name,
-                "startDate": p.start_date.isoformat(),
-                "endDate": p.end_date.isoformat(),
-                "isHardLocked": p.status == "LOCKED",
-            }
-            for p in periods
-        ],
-        "samples": auditor_workspace["auditSamples"],
-        "fafMetadata": auditor_workspace["taxAuditFile"],
-        "auditorWorkspace": auditor_workspace,
-    }
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Coming soon: Auditor FAF workspace")
 

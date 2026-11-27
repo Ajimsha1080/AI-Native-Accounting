@@ -24,11 +24,21 @@ const FORBIDDEN_CORE_PATTERNS = [
   /\bfake_transaction\b/i,
   /\bmockTotalDebits\b/i,
   /\bhardcoded_balance\b/i,
-  /\bsimulate_success\b/i
+  /\bsimulate_success\b/i,
+  /\bsample_employees\b/,
+  /\bsample_assets\b/,
+  /\bDEFAULT_TENANTS\b/,
+  /\b_IN_MEMORY_/i,
+  /\bprop-001\b/,
+  /\bsug-001\b/,
+  /AE\d{21}/,
+  /\b100456789012345\b/,
+  /\bwpsCompliant\b/,
 ];
 
 const SCAN_DIRS = [
   { path: resolve(process.cwd(), 'apps/web/app/api'), isApi: true },
+  { path: resolve(process.cwd(), 'apps/web/src'), isApi: false },
   { path: resolve(process.cwd(), 'packages/ledger-core/src'), isApi: false },
   { path: resolve(process.cwd(), 'packages/mcp-server/src'), isApi: false },
   { path: resolve(process.cwd(), 'packages/shared-types/src'), isApi: false },
