@@ -5,6 +5,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.ai.ocr_extractor import InvoiceOcrExtractor, is_valid_uae_trn, parse_decimal_to_fils
 from app.main import app
+from tests.conftest import create_test_auth_headers
 
 
 def test_parse_decimal_to_fils():
@@ -52,6 +53,7 @@ def test_deterministic_ocr_parsing():
 @pytest.mark.asyncio
 async def test_api_ocr_extract_invoice():
     transport = ASGITransport(app=app)
+    headers = await create_test_auth_headers()
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         invoice_content = b"""
         TAX INVOICE
@@ -64,7 +66,7 @@ async def test_api_ocr_extract_invoice():
         Total: 5250.00
         """
         files = {"file": ("invoice_sample.txt", io.BytesIO(invoice_content), "text/plain")}
-        res = await client.post("/api/v1/ai/ocr/extract-invoice", files=files)
+        res = await client.post("/api/v1/ai/ocr/extract-invoice", files=files, headers=headers)
         assert res.status_code == 200
         data = res.json()
         assert data["success"] is True

@@ -53,17 +53,17 @@ metadata:
     app.kubernetes.io/part-of: ledger-ae
 type: Opaque
 stringData:
-  database-url: "postgresql://ledger_admin:LedgerSecure_2026!@ledger-postgres-svc.ledger-ae.svc.cluster.local:5432/ledger_ae"
-  backend-database-url: "postgresql+asyncpg://ledger_admin:LedgerSecure_2026!@ledger-postgres-svc.ledger-ae.svc.cluster.local:5432/ledger_ae"
-  jwt-secret: "01234567890123456789012345678901"
-  totp-encryption-key: "01234567890123456789012345678901"
-  nextauth-secret: "production_secret_32_chars_long_2026!"
-  anthropic-api-key: "sk-ant-production-placeholder-replace-in-vault"
-  s3-access-key: "ledger_minio_admin"
-  s3-secret-key: "LedgerMinioSecret_2026!"
-  redis-password: "LedgerRedisAuth_2026!"
-  postgres-user: "ledger_admin"
-  postgres-password: "LedgerSecure_2026!"
+  database-url: "postgresql://ledger_app:REPLACE_IN_KEY_VAULT@ledger-postgres-svc.ledger-ae.svc.cluster.local:5432/ledger_ae"
+  backend-database-url: "postgresql+asyncpg://ledger_app:REPLACE_IN_KEY_VAULT@ledger-postgres-svc.ledger-ae.svc.cluster.local:5432/ledger_ae"
+  jwt-secret: "REPLACE_WITH_64_CHAR_RANDOM_SECRET"
+  totp-encryption-key: "REPLACE_WITH_BASE64_32_BYTE_KEY"
+  nextauth-secret: "REPLACE_WITH_64_CHAR_RANDOM_SECRET"
+  anthropic-api-key: "REPLACE_IN_KEY_VAULT"
+  s3-access-key: "REPLACE_IN_KEY_VAULT"
+  s3-secret-key: "REPLACE_IN_KEY_VAULT"
+  redis-password: "REPLACE_IN_KEY_VAULT"
+  postgres-user: "ledger_migrator"
+  postgres-password: "REPLACE_IN_KEY_VAULT"
   postgres-db: "ledger_ae"
 ---
 apiVersion: v1

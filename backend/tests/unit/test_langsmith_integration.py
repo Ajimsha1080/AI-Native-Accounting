@@ -1,13 +1,14 @@
 """Unit and integration tests for LangSmith Enterprise Observability in LedgerAE."""
 
+import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
 from app.ai.langsmith_client import langsmith_manager
 from app.ai.llm_gateway import LiteLLMGateway
 from app.core.config import settings
-from app.core.security import create_session_jwt
 from app.main import app
+from tests.conftest import create_test_auth_headers
 
 
 @pytest.fixture
@@ -17,13 +18,14 @@ def test_client():
 
 @pytest.fixture
 def auth_headers():
-    token = create_session_jwt(
-        user_id="00000000-0000-0000-0000-000000000001",
-        email="cfo@group.ae",
-        role="CFO",
-        tenant_id="00000000-0000-0000-0000-000000000001",
+    return asyncio.run(
+        create_test_auth_headers(
+            user_id="00000000-0000-0000-0000-000000000001",
+            email="cfo@group.ae",
+            role="CFO",
+            tenant_id="00000000-0000-0000-0000-000000000001",
+        )
     )
-    return {"Authorization": f"Bearer {token}"}
 
 
 def test_langsmith_manager_status():

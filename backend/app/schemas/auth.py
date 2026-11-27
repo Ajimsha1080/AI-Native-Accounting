@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -6,6 +6,13 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=6)
     tenantSlug: str | None = None
     orgSlug: str | None = None
+
+    @model_validator(mode="after")
+    def require_tenant_slug(self) -> "LoginRequest":
+        slug = (self.tenantSlug or self.orgSlug or "").strip()
+        if not slug:
+            raise ValueError("tenantSlug is required.")
+        return self
 
 
 class LoginResponse(BaseModel):

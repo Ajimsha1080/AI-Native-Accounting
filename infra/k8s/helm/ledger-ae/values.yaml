@@ -117,19 +117,19 @@ config:
   s3Bucket: ledger-ae-einvoices
   s3Region: me-central-1
 
-# Secrets (use external secret stores or override in values-prod.yaml)
+# Secrets (MUST be injected from Azure Key Vault / External Secrets Operator; never commit real credentials)
 secrets:
-  databaseUrl: "postgresql://ledger_admin:LedgerSecure_2026!@ledger-postgres-svc:5432/ledger_ae"
-  backendDatabaseUrl: "postgresql+asyncpg://ledger_admin:LedgerSecure_2026!@ledger-postgres-svc:5432/ledger_ae"
-  jwtSecret: "01234567890123456789012345678901"
-  totpEncryptionKey: "01234567890123456789012345678901"
-  nextauthSecret: "production_secret_32_chars_long_2026!"
-  anthropicApiKey: "sk-ant-production-placeholder-replace-in-vault"
-  s3AccessKey: "ledger_minio_admin"
-  s3SecretKey: "LedgerMinioSecret_2026!"
-  redisPassword: "LedgerRedisAuth_2026!"
-  postgresUser: "ledger_admin"
-  postgresPassword: "LedgerSecure_2026!"
+  databaseUrl: "postgresql://ledger_app:REPLACE_IN_KEY_VAULT@ledger-postgres-svc:5432/ledger_ae"
+  backendDatabaseUrl: "postgresql+asyncpg://ledger_app:REPLACE_IN_KEY_VAULT@ledger-postgres-svc:5432/ledger_ae"
+  jwtSecret: "REPLACE_WITH_64_CHAR_RANDOM_SECRET"
+  totpEncryptionKey: "REPLACE_WITH_BASE64_32_BYTE_KEY"
+  nextauthSecret: "REPLACE_WITH_64_CHAR_RANDOM_SECRET"
+  anthropicApiKey: "REPLACE_IN_KEY_VAULT"
+  s3AccessKey: "REPLACE_IN_KEY_VAULT"
+  s3SecretKey: "REPLACE_IN_KEY_VAULT"
+  redisPassword: "REPLACE_IN_KEY_VAULT"
+  postgresUser: "ledger_migrator"
+  postgresPassword: "REPLACE_IN_KEY_VAULT"
   postgresDb: "ledger_ae"
 
 # Database Migration Job

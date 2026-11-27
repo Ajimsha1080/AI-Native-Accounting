@@ -23,7 +23,8 @@ from app.ai.ocr_extractor import (
 from app.ai.rag.document_ingestion import parse_and_process_document
 from app.ai.rag.retrieval import StatutoryRagEngine
 from app.ai.rag.tenant_knowledge import register_tenant_document_chunks, remove_tenant_document
-from app.api.deps import get_current_user_claims, get_optional_user_claims, get_tenant_db
+from app.api.deps import get_tenant_db
+from app.core.rbac import Permission, require_permission
 from app.models.auth import User
 from app.models.ledger import TenantRagChunk, TenantRagDocument
 
@@ -94,7 +95,7 @@ class LangSmithTestTraceRequest(BaseModel):
 @router.post("/rag/search")
 async def search_statutory_guidance(
     req: RagSearchRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     engine = StatutoryRagEngine()
     results = engine.search_guidance(
@@ -115,7 +116,7 @@ async def search_statutory_guidance(
 @router.post("/assistant/query")
 async def query_ai_assistant(
     req: AssistantQueryRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     engine = StatutoryRagEngine()
     answer = engine.answer_accounting_query(
@@ -135,7 +136,7 @@ async def query_ai_assistant(
 # -----------------------------------------------------------------------------
 @router.get("/guardrails/status")
 async def get_guardrails_status(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Returns active financial, security, and statutory guardrails with enforcement metadata."""
     return {
@@ -209,7 +210,7 @@ async def get_guardrails_status(
 @router.post("/guardrails/check")
 async def run_guardrail_check(
     req: GuardrailCheckRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Runs a real-time inspection of text, queries, or journal lines against all guardrails."""
     orchestrator = GuardrailOrchestrator()
@@ -248,7 +249,7 @@ async def run_guardrail_check(
 async def list_agent_memories(
     memoryType: MemoryType | None = Query(None, description="Filter by memory type"),
     query: str | None = Query(None, description="Search keyword"),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Retrieves learned long-term accounting memories, vendor classifications, and policy rules."""
     engine = AgentMemoryEngine()
@@ -268,7 +269,7 @@ async def list_agent_memories(
 @router.post("/memory")
 async def add_agent_memory(
     req: AddMemoryPayload,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Adds or updates a long-term memory rule for the tenant."""
     engine = AgentMemoryEngine()
@@ -291,7 +292,7 @@ async def add_agent_memory(
 @router.delete("/memory/{memory_id}")
 async def delete_agent_memory(
     memory_id: str,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Removes or deactivates a learned memory item."""
     engine = AgentMemoryEngine()
@@ -310,7 +311,7 @@ async def delete_agent_memory(
 @router.get("/memory/lookup-vendor")
 async def lookup_vendor_memory(
     vendor: str = Query(..., min_length=2, description="Vendor name"),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Fast recall of learned vendor account classification."""
     engine = AgentMemoryEngine()
@@ -328,7 +329,7 @@ async def lookup_vendor_memory(
 # -----------------------------------------------------------------------------
 @router.get("/llm/providers")
 async def list_llm_providers(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Returns available LLM providers, model tiers, and configuration health via LiteLLM."""
     gateway = LiteLLMGateway()
@@ -345,7 +346,7 @@ async def list_llm_providers(
 @router.post("/llm/complete")
 async def complete_with_llm(
     req: LlmCompletionRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Executes a multi-model completion through LiteLLM with active guardrails & telemetry."""
     gateway = LiteLLMGateway()
@@ -371,7 +372,7 @@ async def complete_with_llm(
 # -----------------------------------------------------------------------------
 @router.get("/langsmith/status")
 async def get_langsmith_status(
-    claims: dict[str, Any] | None = Depends(get_optional_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Returns LangSmith enterprise observability state, project, and connectivity health."""
     return {
@@ -382,7 +383,7 @@ async def get_langsmith_status(
 
 @router.post("/langsmith/check-connection")
 async def check_langsmith_connection(
-    claims: dict[str, Any] | None = Depends(get_optional_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Tests live reachability of LangSmith enterprise cluster."""
     result = langsmith_manager.check_connection()
@@ -395,7 +396,7 @@ async def check_langsmith_connection(
 @router.post("/langsmith/test-trace")
 async def dispatch_langsmith_test_trace(
     req: LangSmithTestTraceRequest,
-    claims: dict[str, Any] | None = Depends(get_optional_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Dispatches a test trace to verify telemetry capture in the LangSmith project."""
     user_id = claims.get("sub") if claims else "developer"
@@ -417,7 +418,7 @@ async def dispatch_langsmith_test_trace(
 @router.post("/ocr/extract-invoice")
 async def extract_invoice_ocr(
     file: UploadFile = File(...),
-    claims: dict[str, Any] | None = Depends(get_optional_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Bilingual UAE Invoice & Receipt OCR Extraction Endpoint.
     Extracts vendor legal name, 15-digit TRN, dates, lines, and tax amounts into integer fils.
@@ -469,7 +470,7 @@ async def extract_invoice_ocr(
 @router.post("/ocr/extract-bank-statement")
 async def extract_bank_statement_ocr(
     file: UploadFile = File(...),
-    claims: dict[str, Any] | None = Depends(get_optional_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Bilingual Bank Statement OCR Extraction Endpoint.
     Extracts account, opening/closing balance, rows, and running balances in integer fils.
@@ -523,7 +524,7 @@ async def extract_bank_statement_ocr(
 # -----------------------------------------------------------------------------
 @router.get("/hitl/pending")
 async def list_pending_approvals(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Lists all pending approval items requiring human review for the tenant."""
     tenant_id = claims["tenant_id"]
@@ -541,7 +542,7 @@ async def list_pending_approvals(
 @router.get("/hitl/items/{item_id}")
 async def get_approval_item_detail(
     item_id: str,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Retrieves full details of an approval item, including extracted data and validation checks."""
     item = HitlWorkflowEngine.get_approval_item(item_id, claims["tenant_id"])
@@ -560,7 +561,7 @@ async def get_approval_item_detail(
 async def review_approval_item(
     item_id: str,
     req: ApprovalDecisionRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
 ):
     """Reviews an approval item. Enforces segregation of duties (creator cannot approve their own item)
 
@@ -601,7 +602,7 @@ async def upload_document_for_rag(
     file: UploadFile = File(...),
     category: str = Form("GENERAL"),
     title: str | None = Form(None),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.RAG_MANAGE)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Uploads, parses, and semantically chunks a user document into the tenant's RAG knowledge base.
@@ -692,7 +693,7 @@ async def upload_document_for_rag(
         db.add(c_rec)
         chunk_records.append(c_rec)
 
-    await db.commit()
+    await db.flush()
 
     # 5. Register in active tenant knowledge cache for instantaneous RAG retrieval
     register_tenant_document_chunks(
@@ -723,7 +724,7 @@ async def upload_document_for_rag(
 
 @router.get("/rag/documents")
 async def list_tenant_rag_documents(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Lists all user-uploaded knowledge base documents for the active tenant."""
@@ -759,7 +760,7 @@ async def list_tenant_rag_documents(
 @router.delete("/rag/documents/{document_id}")
 async def delete_tenant_rag_document(
     document_id: str,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.RAG_MANAGE)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Deletes an uploaded document and all its indexed chunks from the tenant's RAG knowledge base."""
@@ -773,7 +774,7 @@ async def delete_tenant_rag_document(
         .where(TenantRagDocument.id == doc_uuid, TenantRagDocument.tenant_id == tenant_uuid)
     )
     res = await db.execute(stmt)
-    await db.commit()
+    await db.flush()
 
     if (getattr(res, "rowcount", 0) or 0) == 0:
         raise HTTPException(

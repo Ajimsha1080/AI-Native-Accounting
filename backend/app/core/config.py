@@ -1,5 +1,18 @@
-from pydantic import AliasChoices, Field, field_validator
+import base64
+import json
+
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_WEAK_SECRET_VALUES = {
+    "01234567890123456789012345678901",
+    "changeme",
+    "secret",
+    "password",
+    "ledger_app_secure_pass",
+    "LedgerSecure_2026!",
+    "LedgerMinioSecret_2026!",
+}
 
 
 class Settings(BaseSettings):
@@ -9,18 +22,22 @@ class Settings(BaseSettings):
 
     ENVIRONMENT: str = Field(default="development", alias="NODE_ENV")
     PORT: int = Field(default=8080)
-    HOST: str = Field(default="0.0.0.0")
+    HOST: str = Field(default="127.0.0.1")
 
-    # PostgreSQL Database
-    DATABASE_URL: str = Field(
-        default="postgresql+asyncpg://ledger_app:ledger_app_secure_pass@localhost:9527/ledger_ae_test"
-    )
+    # PostgreSQL Database (required, no default credentials)
+    DATABASE_URL: str = Field(...)
     TEST_DATABASE_URL: str | None = None
 
-    # Security & Cryptography (OWASP ASVS L2)
-    JWT_SECRET: str = Field(default="01234567890123456789012345678901")
-    TOTP_ENCRYPTION_KEY: str = Field(default="01234567890123456789012345678901")
+    # Security & Cryptography (OWASP ASVS L2) - required, no defaults
+    JWT_SECRET: str = Field(...)
+    TOTP_ENCRYPTION_KEY: str = Field(...)
+    TOTP_KEY_ID: str = Field(default="v1")
+    # Optional JSON map of historical key_id -> base64(32-byte key) for rotation
+    TOTP_PREVIOUS_KEYS_JSON: str = Field(default="{}")
     SESSION_TTL_SECONDS: int = Field(default=28800)  # 8 hours
+
+    # CORS Origins from environment (comma-separated or JSON list)
+    CORS_ORIGINS: list[str] = Field(default=["http://localhost:3010", "http://127.0.0.1:3010"])
 
     # Multi-Model LLM Gateway (LiteLLM)
     ANTHROPIC_API_KEY: str | None = None
@@ -64,6 +81,18 @@ class Settings(BaseSettings):
     BANK_AGGREGATOR_PROVIDER: str = Field(default="LEAN_TECHNOLOGIES")
     BANK_AGGREGATOR_API_KEY: str | None = None
 
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, v: object) -> list[str]:
+        if isinstance(v, str):
+            s = v.strip()
+            if s.startswith("["):
+                return json.loads(s)
+            return [origin.strip() for origin in s.split(",") if origin.strip()]
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        return []
+
     @field_validator("JWT_SECRET")
     @classmethod
     def validate_jwt_secret(cls, v: str) -> str:
@@ -76,13 +105,48 @@ class Settings(BaseSettings):
     @field_validator("TOTP_ENCRYPTION_KEY")
     @classmethod
     def validate_totp_key(cls, v: str) -> str:
-        if len(v) < 32:
-            raise ValueError("TOTP_ENCRYPTION_KEY must be at least 32 characters long.")
+        try:
+            decoded = base64.b64decode(v, validate=True)
+        except Exception as exc:
+            raise ValueError(
+                "TOTP_ENCRYPTION_KEY must be valid base64 encoding of exactly 32 bytes."
+            ) from exc
+        if len(decoded) != 32:
+            raise ValueError(
+                f"TOTP_ENCRYPTION_KEY must decode to exactly 32 bytes (got {len(decoded)})."
+            )
         return v
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        if self.ENVIRONMENT.lower() == "production":
+            if self.JWT_SECRET in _WEAK_SECRET_VALUES or len(set(self.JWT_SECRET)) < 10:
+                raise ValueError("Refusing to start in production with weak or placeholder JWT_SECRET.")
+            if (
+                self.TOTP_ENCRYPTION_KEY in _WEAK_SECRET_VALUES
+                or base64.b64decode(self.TOTP_ENCRYPTION_KEY) == b"\x00" * 32
+            ):
+                raise ValueError(
+                    "Refusing to start in production with weak or placeholder TOTP_ENCRYPTION_KEY."
+                )
+            for weak in _WEAK_SECRET_VALUES:
+                if weak in self.DATABASE_URL:
+                    raise ValueError(
+                        "Refusing to start in production with placeholder password in DATABASE_URL."
+                    )
+        return self
+
+    @property
+    def docs_enabled(self) -> bool:
+        return self.ENVIRONMENT.lower() != "production"
+
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT.lower() == "production"
 
     @property
     def sync_database_url(self) -> str:
-        """Returns standard synchronous psycopg2 connection string for migrations/scripts."""
+        """Returns standard synchronous connection string for migrations/scripts."""
         url = self.DATABASE_URL
         if url.startswith("postgresql+asyncpg://"):
             return url.replace("postgresql+asyncpg://", "postgresql://")

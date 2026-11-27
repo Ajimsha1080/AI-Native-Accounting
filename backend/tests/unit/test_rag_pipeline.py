@@ -7,8 +7,8 @@ from app.ai.guardrails.financial_guardrails import (
     verify_no_vector_arithmetic,
 )
 from app.ai.rag.retrieval import StatutoryRagEngine
-from app.core.security import create_session_jwt
 from app.main import app
+from tests.conftest import create_test_auth_headers
 
 
 def test_rag_retrieval_vat_rcm_citation():
@@ -60,13 +60,12 @@ def test_financial_guardrails_reject_non_integer_money():
 @pytest.mark.asyncio
 async def test_ai_rag_endpoints_via_fastapi():
     transport = ASGITransport(app=app)
-    token = create_session_jwt(
+    headers = await create_test_auth_headers(
         user_id="00000000-0000-0000-0000-000000000001",
         tenant_id="00000000-0000-0000-0000-000000000001",
         email="cfo@alnoor.ae",
-        role="owner",
+        role="OWNER",
     )
-    headers = {"Authorization": f"Bearer {token}"}
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Statutory search

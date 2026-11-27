@@ -11,8 +11,8 @@ from app.ai.rag.tenant_knowledge import (
     register_tenant_document_chunks,
     remove_tenant_document,
 )
-from app.core.security import create_session_jwt
 from app.main import app
+from tests.conftest import create_test_auth_headers
 
 
 def test_document_chunking_and_keywords():
@@ -101,13 +101,12 @@ def test_tenant_knowledge_registration_and_retrieval():
 async def test_api_upload_list_and_delete_document():
     transport = ASGITransport(app=app)
     tenant_id = "00000000-0000-0000-0000-000000000001"
-    token = create_session_jwt(
+    headers = await create_test_auth_headers(
         user_id="00000000-0000-0000-0000-000000000001",
         tenant_id=tenant_id,
         email="cfo@alnoor.ae",
-        role="owner",
+        role="OWNER",
     )
-    headers = {"Authorization": f"Bearer {token}"}
 
     file_content = b"""
     AL NOOR HOLDING TAX RULING MEMO

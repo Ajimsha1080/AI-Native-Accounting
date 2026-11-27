@@ -10,7 +10,13 @@ from sqlalchemy import desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.memory import AgentMemoryEngine
-from app.api.deps import get_current_user_claims, get_tenant_db
+from app.api.deps import get_tenant_db
+from app.core.rbac import (
+    Permission,
+    enforce_segregation_of_duties,
+    has_permission,
+    require_permission,
+)
 from app.domain.payroll.wps import generate_wps_sif_file
 from app.models.auth import LegalEntity
 from app.models.ledger import (
@@ -49,7 +55,7 @@ _sandbox_mode: bool = False
 async def list_invoices(
     entity_id: str | None = Query(None),
     type: str | None = Query(None),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -155,12 +161,29 @@ async def list_invoices(
 @router.post("/invoicing")
 async def create_invoice(
     req: CreateInvoiceRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
     if req.action == "APPROVAL" and req.invoiceId:
+        if not has_permission(claims.get("role"), Permission.INVOICE_APPROVE):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission 'INVOICE_APPROVE' required.",
+            )
+        creator_id = (
+            await db.execute(
+                select(AuditLog.actor_id)
+                .where(
+                    AuditLog.tenant_id == tenant_uuid,
+                    AuditLog.resource_id == req.invoiceId,
+                    AuditLog.action.in_(["INVOICE_CREATED", "BILL_CREATED"]),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        enforce_segregation_of_duties(creator_id, claims.get("sub"), "invoice")
         new_status = "APPROVED" if req.decision == "APPROVE" else "REJECTED"
         inv_uuid = uuid.UUID(req.invoiceId)
         res1 = await db.execute(
@@ -239,6 +262,21 @@ async def create_invoice(
     db.add(inv)
     await db.flush()
     await db.refresh(inv)
+    db.add(
+        AuditLog(
+            id=uuid.uuid4(),
+            tenant_id=tenant_uuid,
+            entity_id=entity_uuid,
+            action="INVOICE_CREATED",
+            resource_type="INVOICE",
+            resource_id=str(inv.id),
+            actor_id=uuid.UUID(str(claims["sub"])),
+            payload={"invoice_number": inv.invoice_number, "total_fils": inv.total_fils},
+            previous_hash="0" * 64,
+            current_hash="0" * 64,
+        )
+    )
+    await db.flush()
 
     return {
         "success": True,
@@ -252,7 +290,7 @@ async def create_invoice(
 # 2. Vendors & Bills
 @router.get("/vendors/bills")
 async def list_vendor_bills(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -286,12 +324,29 @@ async def list_vendor_bills(
 @router.post("/vendors/bills")
 async def create_vendor_bill(
     req: CreateVendorBillRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
     if req.action in ["APPROVE", "REJECT"] and req.billId:
+        if not has_permission(claims.get("role"), Permission.BILL_APPROVE):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission 'BILL_APPROVE' required.",
+            )
+        creator_id = (
+            await db.execute(
+                select(AuditLog.actor_id)
+                .where(
+                    AuditLog.tenant_id == tenant_uuid,
+                    AuditLog.resource_id == req.billId,
+                    AuditLog.action == "BILL_CREATED",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        enforce_segregation_of_duties(creator_id, claims.get("sub"), "vendor bill")
         new_status = "APPROVED" if req.action == "APPROVE" else "REJECTED"
         try:
             b_uuid = uuid.UUID(req.billId)
@@ -360,6 +415,21 @@ async def create_vendor_bill(
     db.add(bill)
     await db.flush()
     await db.refresh(bill)
+    db.add(
+        AuditLog(
+            id=uuid.uuid4(),
+            tenant_id=tenant_uuid,
+            entity_id=entity_uuid,
+            action="BILL_CREATED",
+            resource_type="VENDOR_BILL",
+            resource_id=str(bill.id),
+            actor_id=uuid.UUID(str(claims["sub"])),
+            payload={"bill_number": bill.bill_number, "total_fils": bill.total_fils},
+            previous_hash="0" * 64,
+            current_hash="0" * 64,
+        )
+    )
+    await db.flush()
 
     return {
         "success": True,
@@ -373,7 +443,7 @@ async def create_vendor_bill(
 # 3. Banking & Reconciliation
 @router.get("/banking/reconciliation")
 async def list_reconciliation(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -467,7 +537,7 @@ async def list_reconciliation(
 @router.post("/banking/reconciliation")
 async def reconcile_bank_line(
     req: MatchBankLineRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -508,7 +578,7 @@ async def reconcile_bank_line(
 @router.get("/reports")
 async def get_reports(
     type: str = "TB",
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     from app.repositories.ledger_repository import LedgerRepository
@@ -614,7 +684,7 @@ async def get_reports(
 @router.post("/reports/builder")
 async def run_report_builder(
     req: ReportBuilderRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     from app.repositories.ledger_repository import LedgerRepository
@@ -701,7 +771,7 @@ async def run_report_builder(
 
 @router.get("/reports/builder")
 async def get_report_builder(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     default_req = ReportBuilderRequest(categories=[], format="JSON")
@@ -711,7 +781,7 @@ async def get_report_builder(
 # 5. Month-End Close & Periods
 @router.get("/close")
 async def get_close_status(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -977,7 +1047,7 @@ async def get_close_status(
 @router.post("/close")
 async def execute_close_action(
     req: CloseActionRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.PERIOD_LOCK)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -1029,7 +1099,7 @@ async def execute_close_action(
 
 # 6. Payroll & WPS
 @router.get("/payroll/wps")
-async def get_payroll_wps(claims: dict[str, Any] = Depends(get_current_user_claims)):
+async def get_payroll_wps(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
     sample_employees = [
         {
             "id": "emp-001",
@@ -1092,7 +1162,7 @@ async def get_payroll_wps(claims: dict[str, Any] = Depends(get_current_user_clai
 @router.post("/payroll/wps")
 async def dispatch_payroll_wps(
     req: WpsRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.PAYROLL_RUN)),
 ):
     sample_employees = [
         {
@@ -1124,7 +1194,7 @@ async def dispatch_payroll_wps(
 # 7. AI Proposals & Governance
 @router.get("/ai/proposals")
 async def list_ai_proposals(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -1209,7 +1279,7 @@ async def list_ai_proposals(
 @router.post("/ai/proposals")
 async def handle_ai_proposal(
     req: AiProposalActionRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.AI_USE)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -1252,7 +1322,7 @@ async def handle_ai_proposal(
 # 8. Audit Log Viewer
 @router.get("/settings/audit-roles")
 async def list_audit_logs(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -1323,7 +1393,7 @@ async def list_audit_logs(
 # 9. E-Invoicing Queue
 @router.get("/einvoicing/queue")
 async def list_einvoicing_queue(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -1355,7 +1425,7 @@ async def list_einvoicing_queue(
 @router.post("/einvoicing/queue")
 async def retry_einvoice(
     req: EInvoiceActionRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.VAT_FILE)),
 ):
     return {
         "success": True,
@@ -1367,7 +1437,7 @@ async def retry_einvoice(
 
 # 10. Fixed Assets
 @router.get("/assets/fixed")
-async def list_fixed_assets(claims: dict[str, Any] = Depends(get_current_user_claims)):
+async def list_fixed_assets(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
     sample_assets = [
         {
             "id": "fa-001",
@@ -1397,7 +1467,7 @@ async def list_fixed_assets(claims: dict[str, Any] = Depends(get_current_user_cl
 @router.post("/assets/fixed")
 async def post_depreciation(
     req: FixedAssetPostRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
 ):
     return {
         "success": True,
@@ -1409,7 +1479,7 @@ async def post_depreciation(
 
 # 11. Ops Console
 @router.get("/ops/console")
-async def get_ops_console(claims: dict[str, Any] = Depends(get_current_user_claims)):
+async def get_ops_console(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
     return {
         "console": {
             "tenantId": claims["tenant_id"],
@@ -1439,7 +1509,7 @@ async def get_ops_console(claims: dict[str, Any] = Depends(get_current_user_clai
 @router.post("/ops/console")
 async def post_ops_console(
     req: OpsConsoleRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.BILLING_ADMIN)),
 ):
     global _sandbox_mode
     _sandbox_mode = req.isSandbox
@@ -1449,7 +1519,7 @@ async def post_ops_console(
 # 12. Multi-Book Consolidation
 @router.get("/consolidation/multibook")
 async def get_consolidation_multibook(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -1493,7 +1563,7 @@ async def get_consolidation_multibook(
 
 # 13. IFRS Revenue & Leases
 @router.get("/ifrs/revenue-leases")
-async def get_ifrs_revenue_leases(claims: dict[str, Any] = Depends(get_current_user_claims)):
+async def get_ifrs_revenue_leases(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
     contracts = [
         {
             "id": "cnt-001",
@@ -1529,7 +1599,7 @@ async def get_ifrs_revenue_leases(claims: dict[str, Any] = Depends(get_current_u
 
 # 14. Customers & Payments
 @router.get("/customers/payments")
-async def list_payments(claims: dict[str, Any] = Depends(get_current_user_claims)):
+async def list_payments(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
     return {
         "payments": [
             {
@@ -1569,7 +1639,7 @@ async def list_payments(claims: dict[str, Any] = Depends(get_current_user_claims
 @router.post("/customers/payments")
 async def create_payment(
     req: CreatePaymentRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
 ):
     return {
         "success": True,
@@ -1596,14 +1666,14 @@ _migration_imports: list[dict[str, Any]] = [
 
 # 15. Onboarding & Migration
 @router.get("/onboarding/import")
-async def list_imports(claims: dict[str, Any] = Depends(get_current_user_claims)):
+async def list_imports(claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ))):
     return {"imports": _migration_imports}
 
 
 @router.post("/onboarding/import")
 async def execute_import(
     req: ImportMigrationRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
 ):
     record_count = len(req.accounts) if req.accounts else 10
     new_imp = {
@@ -1630,7 +1700,7 @@ async def execute_import(
 # 16. Auditor Workspace
 @router.get("/auditor/workspace")
 async def get_auditor_workspace(
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])

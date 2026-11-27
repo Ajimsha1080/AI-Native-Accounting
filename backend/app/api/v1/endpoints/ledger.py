@@ -2,12 +2,13 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user_claims, get_tenant_db
+from app.api.deps import check_idempotency, get_tenant_db, store_idempotency
 from app.core.exceptions import PeriodLockedException, UnbalancedJournalException
+from app.core.rbac import Permission, require_permission
 from app.models.auth import LegalEntity
 from app.models.ledger import Account, AccountingPeriod
 from app.repositories.ledger_repository import LedgerRepository
@@ -19,7 +20,7 @@ router = APIRouter(tags=["Ledger & Tax"])
 @router.get("/dashboard/metrics")
 async def get_dashboard_metrics(
     entity_id: str | None = Query(None),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     repo = LedgerRepository(db)
@@ -106,7 +107,7 @@ async def get_dashboard_metrics(
 @router.get("/ledger/accounts")
 async def get_accounts(
     entity_id: str | None = Query(None),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     repo = LedgerRepository(db)
@@ -127,7 +128,7 @@ async def get_accounts(
 @router.get("/ledger/journals")
 async def get_journals(
     entity_id: str | None = Query(None),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     repo = LedgerRepository(db)
@@ -147,16 +148,15 @@ async def get_journals(
 
 @router.post("/ledger/journals", response_model=PostJournalResponse)
 async def post_journal(
+    request: Request,
     req: PostJournalRequest,
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    role = str(claims.get("role", "")).upper()
-    if role in ["VIEWER", "AUDITOR"]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Role lacks required permission to post journals (requires LEDGER_POST)",
-        )
+    body_bytes = await request.body()
+    cached = await check_idempotency(request, db, claims["tenant_id"], body_bytes)
+    if cached is not None:
+        return cached
 
     repo = LedgerRepository(db)
     tenant_uuid = uuid.UUID(claims["tenant_id"])
@@ -302,14 +302,14 @@ async def post_journal(
             lines=processed_lines,
             user_id=user_uuid,
         )
-        return PostJournalResponse(
-            success=True,
-            voucherId=result["id"],
-            entryNumber=result["entryNumber"],
-            totalAmountFils=result["totalAmountFils"],
-            hashChain=result["hashChain"],
-            status="POSTED",
-            journal={
+        resp_payload = {
+            "success": True,
+            "voucherId": result["id"],
+            "entryNumber": result["entryNumber"],
+            "totalAmountFils": result["totalAmountFils"],
+            "hashChain": result["hashChain"],
+            "status": "POSTED",
+            "journal": {
                 "id": result["id"],
                 "voucherNumber": result["entryNumber"],
                 "entryNumber": result["entryNumber"],
@@ -319,7 +319,9 @@ async def post_journal(
                 "totalDebitMinorUnits": str(result["totalAmountFils"]),
                 "totalCreditMinorUnits": str(result["totalAmountFils"]),
             },
-        )
+        }
+        await store_idempotency(request, db, claims["tenant_id"], body_bytes, 200, resp_payload)
+        return PostJournalResponse(**resp_payload)
     except UnbalancedJournalException as e:
         raise HTTPException(
             status_code=422, detail={"code": e.code, "message": e.message, "details": e.details}
@@ -338,7 +340,7 @@ async def post_journal(
 @router.get("/tax/vat201")
 async def get_vat_201_return(
     entity_id: str | None = Query(None),
-    claims: dict[str, Any] = Depends(get_current_user_claims),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     repo = LedgerRepository(db)

@@ -1,8 +1,8 @@
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.core.security import create_session_jwt
 from app.main import app
+from tests.conftest import create_test_auth_headers
 
 
 @pytest.mark.asyncio
@@ -31,16 +31,14 @@ async def test_unauthorized_access_fails_closed():
 @pytest.mark.asyncio
 async def test_unbalanced_journal_posting_rejected():
     transport = ASGITransport(app=app)
-    # Generate valid test JWT
-    token = create_session_jwt(
+    headers = await create_test_auth_headers(
         user_id="00000000-0000-0000-0000-000000000001",
         tenant_id="00000000-0000-0000-0000-000000000001",
         email="cfo@alnoor.ae",
-        role="owner",
+        role="OWNER",
     )
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        headers = {"Authorization": f"Bearer {token}"}
         payload = {
             "entity_id": "00000000-0000-0000-0000-000000000001",
             "period_id": "00000000-0000-0000-0000-000000000003",
@@ -71,13 +69,12 @@ async def test_unbalanced_journal_posting_rejected():
 @pytest.mark.asyncio
 async def test_payroll_wps_and_ops_endpoints():
     transport = ASGITransport(app=app)
-    token = create_session_jwt(
+    headers = await create_test_auth_headers(
         user_id="00000000-0000-0000-0000-000000000001",
         tenant_id="00000000-0000-0000-0000-000000000001",
         email="cfo@alnoor.ae",
-        role="owner",
+        role="OWNER",
     )
-    headers = {"Authorization": f"Bearer {token}"}
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Payroll WPS GET & POST

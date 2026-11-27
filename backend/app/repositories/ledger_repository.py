@@ -290,7 +290,7 @@ class LedgerRepository:
         )
         self.session.add(audit)
 
-        await self.session.commit()
+        await self.session.flush()
 
         return {
             "id": str(journal_id),

@@ -24,6 +24,7 @@ from app.ai.ocr.engine import (
     OcrResult,
     OcrServiceUnavailableError,
 )
+from tests.conftest import create_test_auth_headers
 from app.ai.ocr_extractor import (
     InvoiceOcrExtractor,
 )
@@ -161,16 +162,17 @@ def test_segregation_of_duties_and_hitl_approval_tier():
 @pytest.mark.asyncio
 async def test_garbage_and_empty_file_rejected_with_422():
     transport = ASGITransport(app=app)
+    headers = await create_test_auth_headers()
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # Empty file
         empty_files = {"file": ("empty.pdf", io.BytesIO(b""), "application/pdf")}
-        res1 = await client.post("/api/v1/ai/ocr/extract-invoice", files=empty_files)
+        res1 = await client.post("/api/v1/ai/ocr/extract-invoice", files=empty_files, headers=headers)
         assert res1.status_code == 422
 
         # Pure punctuation/garbage file
         garbage_bytes = b"..... --- ___ ~~~ +++ /// \\\\\\ ???"
         garbage_files = {"file": ("garbage.txt", io.BytesIO(garbage_bytes), "text/plain")}
-        res2 = await client.post("/api/v1/ai/ocr/extract-invoice", files=garbage_files)
+        res2 = await client.post("/api/v1/ai/ocr/extract-invoice", files=garbage_files, headers=headers)
         assert res2.status_code == 422
 
 
@@ -178,10 +180,11 @@ async def test_garbage_and_empty_file_rejected_with_422():
 async def test_ocr_service_unavailable_returns_503():
     """Simulates OCR engine or service failure returning HTTP 503."""
     transport = ASGITransport(app=app)
+    headers = await create_test_auth_headers()
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         with patch("app.ai.ocr_extractor.ocr_document", side_effect=OcrServiceUnavailableError("OCR Worker Down")):
             test_file = {"file": ("invoice.txt", io.BytesIO(b"Vendor: Test\nTotal: 100.00"), "text/plain")}
-            res = await client.post("/api/v1/ai/ocr/extract-invoice", files=test_file)
+            res = await client.post("/api/v1/ai/ocr/extract-invoice", files=test_file, headers=headers)
             assert res.status_code == 503
             assert "OCR Service Unavailable" in res.json()["detail"]
 
@@ -200,9 +203,10 @@ async def test_scanned_arabic_invoice_structured_extraction():
     المجموع الكلي: 4200.00
     """
     transport = ASGITransport(app=app)
+    headers = await create_test_auth_headers()
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         files = {"file": ("arabic_invoice.txt", io.BytesIO(arabic_text.encode("utf-8")), "text/plain")}
-        res = await client.post("/api/v1/ai/ocr/extract-invoice", files=files)
+        res = await client.post("/api/v1/ai/ocr/extract-invoice", files=files, headers=headers)
         assert res.status_code == 200
         data = res.json()["data"]
         assert data["vendorTrn"] == "100345678900003"
@@ -226,9 +230,10 @@ async def test_scanned_bank_statement_pdf_endpoint():
     Closing Balance: AED 55,000.00
     """
     transport = ASGITransport(app=app)
+    headers = await create_test_auth_headers()
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         files = {"file": ("statement.txt", io.BytesIO(statement_text.encode("utf-8")), "text/plain")}
-        res = await client.post("/api/v1/ai/ocr/extract-bank-statement", files=files)
+        res = await client.post("/api/v1/ai/ocr/extract-bank-statement", files=files, headers=headers)
         assert res.status_code == 200
         data = res.json()["data"]
         assert data["documentType"] == "BANK_STATEMENT"

@@ -1,18 +1,22 @@
 import hashlib
+import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session
+from app.core.config import settings
+from app.core.exceptions import AuthException
 from app.core.security import (
+    create_2fa_challenge_jwt,
     create_session_jwt,
     decrypt_totp_secret,
-    revoke_session_token,
     verify_password,
-    verify_totp_code,
+    verify_session_jwt,
+    verify_totp_and_get_step,
 )
 from app.models.auth import SessionRecord, User
 from app.schemas.auth import (
@@ -25,81 +29,146 @@ from app.schemas.auth import (
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+LOCKOUT_MINUTES = 15
+
+
+async def _check_rate_limit(db: AsyncSession, identifier: str) -> None:
+    row = (
+        await db.execute(
+            text(
+                """
+                SELECT failed_attempts, locked_until, (locked_until IS NOT NULL AND locked_until > NOW()) AS is_locked
+                FROM auth_rate_limits
+                WHERE identifier = :ident
+                LIMIT 1
+                """
+            ),
+            {"ident": identifier},
+        )
+    ).fetchone()
+    if row and row[2]:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Account temporarily locked due to too many failed login attempts. Try again later.",
+        )
+
+
+async def _record_failed_attempt(db: AsyncSession, identifier: str) -> None:
+    await db.execute(
+        text(
+            """
+            INSERT INTO auth_rate_limits (identifier, failed_attempts, locked_until, last_attempt_at)
+            VALUES (:ident, 1, NULL, NOW())
+            ON CONFLICT (identifier) DO UPDATE SET
+                failed_attempts = CASE
+                    WHEN auth_rate_limits.locked_until IS NOT NULL AND auth_rate_limits.locked_until <= NOW()
+                        THEN 1
+                    ELSE auth_rate_limits.failed_attempts + 1
+                END,
+                locked_until = CASE
+                    WHEN (CASE
+                        WHEN auth_rate_limits.locked_until IS NOT NULL AND auth_rate_limits.locked_until <= NOW()
+                            THEN 1
+                        ELSE auth_rate_limits.failed_attempts + 1
+                    END) >= :max_attempts
+                        THEN NOW() + make_interval(mins => :lock_mins)
+                    ELSE NULL
+                END,
+                last_attempt_at = NOW()
+            """
+        ),
+        {"ident": identifier, "max_attempts": MAX_FAILED_LOGIN_ATTEMPTS, "lock_mins": LOCKOUT_MINUTES},
+    )
+    await db.commit()
+
+
+async def _clear_rate_limit(db: AsyncSession, identifier: str) -> None:
+    await db.execute(
+        text("DELETE FROM auth_rate_limits WHERE identifier = :ident"),
+        {"ident": identifier},
+    )
+
+
+def _set_session_cookies(response: Response, session_token: str) -> None:
+    csrf_token = os.urandom(24).hex()
+    secure_flag = settings.is_production
+    response.set_cookie(
+        key="ledger_session",
+        value=session_token,
+        httponly=True,
+        secure=secure_flag,
+        samesite="strict",
+        max_age=settings.SESSION_TTL_SECONDS,
+        path="/",
+    )
+    response.set_cookie(
+        key="ledger_csrf",
+        value=csrf_token,
+        httponly=False,
+        secure=secure_flag,
+        samesite="strict",
+        max_age=settings.SESSION_TTL_SECONDS,
+        path="/",
+    )
+
 
 @router.post("/login", response_model=LoginResponse)
 async def login(req: LoginRequest, response: Response, db: AsyncSession = Depends(get_db_session)):
-    from sqlalchemy import func, text
-
-    from app.models.auth import Tenant
-
     clean_email = (req.email or "").strip().lower()
-    raw_slug = (req.tenantSlug or req.orgSlug or "").strip().lower()
+    clean_slug = (req.tenantSlug or req.orgSlug or "").strip().lower()
+    rate_limit_key = f"{clean_slug}:{clean_email}"
 
-    # Reset tenant context so we can view active tenants (tenants select policy allows null context)
-    await db.execute(text("SELECT set_config('app.current_tenant_id', '', false)"))
-    all_tenants = (await db.execute(select(Tenant.id, Tenant.slug))).fetchall()
+    await _check_rate_limit(db, rate_limit_key)
 
-    # Prioritize candidate tenants matching the provided slug
-    candidates = []
-    if raw_slug:
-        candidates = [
-            t
-            for t in all_tenants
-            if t[1] == raw_slug or t[1].startswith(raw_slug) or raw_slug.startswith(t[1])
-        ]
-    for t in all_tenants:
-        if t not in candidates:
-            candidates.append(t)
-
-    user = None
-    target_tenant_id = None
-
-    for t_id, _ in candidates:
+    # Resolve exact tenant by slug via SECURITY DEFINER helper (never loops over all tenants)
+    target_tenant_uuid = (
         await db.execute(
-            text("SELECT set_config('app.current_tenant_id', :tid, false)"),
-            {"tid": str(t_id)},
+            text("SELECT app.resolve_tenant_id_by_slug(:slug)"),
+            {"slug": clean_slug},
         )
-        stmt = select(User).where(func.lower(User.email) == clean_email)
-        found = (await db.execute(stmt)).scalar_one_or_none()
-        if found:
-            user = found
-            target_tenant_id = str(t_id)
-            break
+    ).scalar_one_or_none()
 
-    if not user:
+    if not target_tenant_uuid:
+        await _record_failed_attempt(db, rate_limit_key)
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password."
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid company ID, email, or password.",
         )
 
-    # Resilient password verification: checks exact, trimmed, and initial case variation
-    pwd = req.password or ""
-    pwd_trimmed = pwd.strip()
-    alt_pwd = (
-        pwd_trimmed.capitalize()
-        if (pwd_trimmed and pwd_trimmed[0].islower())
-        else (pwd_trimmed[0].lower() + pwd_trimmed[1:] if pwd_trimmed else "")
-    )
-    is_valid_pwd = (
-        verify_password(pwd, user.password_hash)
-        or verify_password(pwd_trimmed, user.password_hash)
-        or (bool(alt_pwd) and verify_password(alt_pwd, user.password_hash))
-    )
-
-    if not is_valid_pwd:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password."
-        )
-
-    # Set PostgreSQL RLS tenant context for this session
+    target_tenant_id = str(target_tenant_uuid)
     await db.execute(
-        text("SELECT set_config('app.current_tenant_id', :tid, false)"),
+        text("SELECT set_config('app.current_tenant_id', :tid, true)"),
         {"tid": target_tenant_id},
     )
 
+    stmt = select(User).where(func.lower(User.email) == clean_email)
+    user = (await db.execute(stmt)).scalar_one_or_none()
+
+    if not user or not user.is_active:
+        await _record_failed_attempt(db, rate_limit_key)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid company ID, email, or password.",
+        )
+
+    # Exact password check only (no trimmed or case-flipped variants)
+    if not verify_password(req.password, user.password_hash):
+        await _record_failed_attempt(db, rate_limit_key)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid company ID, email, or password.",
+        )
+
+    await _clear_rate_limit(db, rate_limit_key)
+
     if not user.is_2fa_enabled:
-        # User has 2FA disabled - issue full session cookie directly
         session_token = create_session_jwt(
-            user_id=str(user.id), tenant_id=str(user.tenant_id), email=user.email, role=user.role
+            user_id=str(user.id),
+            tenant_id=str(user.tenant_id),
+            email=user.email,
+            role=user.role,
+            typ="session",
         )
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
         session_rec = SessionRecord(
@@ -108,21 +177,13 @@ async def login(req: LoginRequest, response: Response, db: AsyncSession = Depend
             tenant_id=user.tenant_id,
             session_token_hash=token_hash,
             role=user.role,
-            expires_at=datetime.utcnow() + timedelta(hours=8),
-            issued_at=datetime.utcnow(),
+            expires_at=datetime.now(UTC) + timedelta(seconds=settings.SESSION_TTL_SECONDS),
+            issued_at=datetime.now(UTC),
         )
         db.add(session_rec)
         await db.commit()
 
-        response.set_cookie(
-            key="ledger_session",
-            value=session_token,
-            httponly=True,
-            secure=False,
-            samesite="lax",
-            max_age=28800,
-            path="/",
-        )
+        _set_session_cookies(response, session_token)
         return LoginResponse(
             success=True,
             requires2FA=False,
@@ -130,14 +191,15 @@ async def login(req: LoginRequest, response: Response, db: AsyncSession = Depend
             message="Login successful.",
         )
 
-    # Issue a short-lived 2FA challenge token (5 minutes)
-    temp_token = create_session_jwt(
+    # Issue short-lived 2FA challenge JWT (typ='2fa_challenge')
+    temp_token = create_2fa_challenge_jwt(
         user_id=str(user.id),
         tenant_id=str(user.tenant_id),
         email=user.email,
         role=user.role,
         expires_delta_seconds=300,
     )
+    await db.commit()
 
     return LoginResponse(
         success=True,
@@ -151,35 +213,50 @@ async def login(req: LoginRequest, response: Response, db: AsyncSession = Depend
 async def verify_2fa(
     req: Verify2FaRequest, response: Response, db: AsyncSession = Depends(get_db_session)
 ):
-    from sqlalchemy import text
+    try:
+        claims = verify_session_jwt(req.tempToken, expected_typ="2fa_challenge")
+    except AuthException as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=e.message)
 
-    from app.core.security import verify_session_jwt
-
-    claims = verify_session_jwt(req.tempToken)
-    tenant_id = claims.get("tenant_id", "00000000-0000-0000-0000-000000000001")
+    tenant_id = claims["tenant_id"]
     await db.execute(
-        text("SELECT set_config('app.current_tenant_id', :tid, false)"), {"tid": tenant_id}
+        text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+        {"tid": tenant_id},
     )
 
     user_id = uuid.UUID(claims["sub"])
-
     stmt = select(User).where(User.id == user_id)
     user = (await db.execute(stmt)).scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found.")
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive.")
 
-    # If TOTP secret is present, verify code
-    if user.totp_secret_encrypted:
-        secret = decrypt_totp_secret(user.totp_secret_encrypted)
-        if not verify_totp_code(secret, req.code):
-            raise HTTPException(status_code=401, detail="Invalid 2FA code.")
+    # Never skip TOTP check; block replay of already-used TOTP steps
+    if not user.totp_secret_encrypted:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="2FA TOTP is not enrolled for this user.",
+        )
 
-    # Create full 8-hour session JWT
+    secret = decrypt_totp_secret(user.totp_secret_encrypted)
+    matched_step = verify_totp_and_get_step(
+        secret, req.code, last_used_step=user.totp_last_used_step, window=1
+    )
+    if matched_step is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or already-used 2FA code.",
+        )
+
+    user.totp_last_used_step = matched_step
+
     session_token = create_session_jwt(
-        user_id=str(user.id), tenant_id=str(user.tenant_id), email=user.email, role=user.role
+        user_id=str(user.id),
+        tenant_id=str(user.tenant_id),
+        email=user.email,
+        role=user.role,
+        typ="session",
     )
 
-    # Persist session record
     token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
     session_rec = SessionRecord(
         id=uuid.uuid4(),
@@ -187,22 +264,13 @@ async def verify_2fa(
         tenant_id=user.tenant_id,
         session_token_hash=token_hash,
         role=user.role,
-        expires_at=datetime.utcnow() + timedelta(hours=8),
-        issued_at=datetime.utcnow(),
+        expires_at=datetime.now(UTC) + timedelta(seconds=settings.SESSION_TTL_SECONDS),
+        issued_at=datetime.now(UTC),
     )
     db.add(session_rec)
     await db.commit()
 
-    # Set secure HTTP-only cookie
-    response.set_cookie(
-        key="ledger_session",
-        value=session_token,
-        httponly=True,
-        secure=False,  # True in production HTTPS
-        samesite="lax",
-        max_age=28800,
-        path="/",
-    )
+    _set_session_cookies(response, session_token)
 
     return Verify2FaResponse(
         success=True,
@@ -225,16 +293,24 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
         token = auth_header[7:].strip()
 
     if token:
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
-        await db.execute(
-            text(
-                "UPDATE sessions SET is_revoked = true, revoked_at = NOW(), revoked_reason = 'USER_LOGOUT' "
-                "WHERE session_token_hash = :th OR session_token_hash = :raw"
-            ),
-            {"th": token_hash, "raw": token},
-        )
-        await db.commit()
-        revoke_session_token(token)
+        try:
+            claims = verify_session_jwt(token, expected_typ="session")
+            await db.execute(
+                text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+                {"tid": claims["tenant_id"]},
+            )
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            await db.execute(
+                text(
+                    "UPDATE sessions SET is_revoked = true, revoked_at = NOW(), revoked_reason = 'USER_LOGOUT' "
+                    "WHERE session_token_hash = :th"
+                ),
+                {"th": token_hash},
+            )
+            await db.commit()
+        except AuthException:
+            pass
 
     response.delete_cookie(key="ledger_session", path="/")
+    response.delete_cookie(key="ledger_csrf", path="/")
     return {"success": True, "message": "Logged out successfully."}

@@ -75,12 +75,11 @@ cp .env.example .env.local
 
 Ensure `apps/web/.env.local` contains:
 ```env
-PORT=3005
+PORT=3010
 BACKEND_API_URL=http://127.0.0.1:8080
-DATABASE_URL=postgresql://ledger_app:ledger_app_secure_pass@localhost:9527/ledger_ae_test
-JWT_SECRET=01234567890123456789012345678901
-ENCRYPTION_KEY=01234567890123456789012345678901
-TOTP_ENCRYPTION_KEY=01234567890123456789012345678901
+DATABASE_URL=postgresql://ledger_app:<password>@localhost:9527/ledger_ae_test
+JWT_SECRET=<generate-at-least-32-random-chars>
+TOTP_ENCRYPTION_KEY=<base64-encoded-32-bytes>
 
 # LangSmith Enterprise Observability (Optional for live cloud tracing)
 LANGSMITH_TRACING=true

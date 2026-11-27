@@ -1,39 +1,48 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-const BACKEND_BASE_URL = process.env.BACKEND_API_URL || 'http://127.0.0.1:8000';
+function getBackendBaseUrl(): string {
+  const url = process.env.BACKEND_API_URL;
+  if (!url) {
+    throw new Error('BACKEND_API_URL environment variable is required.');
+  }
+  return url;
+}
+
+const STRIPPED_HEADERS = ['x-tenant-id', 'x-user-id', 'x-entity-id', 'host'];
 
 /**
- * Enterprise Proxy Forwarder:
- * Forwards frontend requests from Next.js to the pure Python FastAPI backend.
- * Guarantees zero business logic in Node.js while preserving all frontend contracts,
- * session cookies, CORS headers, and status codes.
+ * Pure Next.js Proxy Forwarder:
+ * Forwards authenticated requests from Next.js to the Python FastAPI backend.
+ * Never injects identity headers and strips any client-supplied identity headers.
  */
 export async function proxyToPythonBackend(request: NextRequest): Promise<NextResponse> {
-  const targetUrl = new URL(request.nextUrl.pathname + request.nextUrl.search, BACKEND_BASE_URL);
+  let backendBaseUrl: string;
+  try {
+    backendBaseUrl = getBackendBaseUrl();
+  } catch (err: any) {
+    return NextResponse.json(
+      { success: false, code: 'MISCONFIGURED_PROXY', detail: err.message },
+      { status: 500 }
+    );
+  }
+
+  const targetUrl = new URL(request.nextUrl.pathname + request.nextUrl.search, backendBaseUrl);
 
   const headers = new Headers(request.headers);
-  // Forward host correctly and strip original host header to allow target resolution
-  const clientHost = request.headers.get('host') || 'localhost:3005';
-  headers.set('X-Forwarded-Host', clientHost);
-  headers.set('X-Forwarded-Proto', 'http');
-  headers.delete('host');
+  const clientHost = request.headers.get('host');
+  if (clientHost) {
+    headers.set('X-Forwarded-Host', clientHost);
+  }
+  headers.set('X-Forwarded-Proto', request.nextUrl.protocol.replace(':', '') || 'http');
 
-  // In development, supply default tenant and user context if not authenticated
-  const cookieHeader = request.headers.get('cookie') || '';
-  if (!headers.has('authorization') && !cookieHeader.includes('ledger_session')) {
-    if (!headers.has('x-tenant-id')) {
-      headers.set('x-tenant-id', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
-    }
-    if (!headers.has('x-user-id')) {
-      headers.set('x-user-id', '00000000-0000-0000-0000-000000000001');
-    }
+  for (const h of STRIPPED_HEADERS) {
+    headers.delete(h);
   }
 
   const forwardHeaders: Record<string, string> = {};
   headers.forEach((value, key) => {
     forwardHeaders[key] = value;
   });
-  console.log('[PROXY FORWARD]', targetUrl.toString(), 'x-tenant-id:', forwardHeaders['x-tenant-id']);
 
   const method = request.method.toUpperCase();
   const init: RequestInit = {
@@ -57,7 +66,6 @@ export async function proxyToPythonBackend(request: NextRequest): Promise<NextRe
     const upstreamRes = await fetch(targetUrl.toString(), init);
 
     const responseHeaders = new Headers(upstreamRes.headers);
-    // Strip hop-by-hop headers if needed
     responseHeaders.delete('content-encoding');
 
     const resBody = await upstreamRes.arrayBuffer();
@@ -71,7 +79,7 @@ export async function proxyToPythonBackend(request: NextRequest): Promise<NextRe
       {
         success: false,
         code: 'BACKEND_UNAVAILABLE',
-        message: `FastAPI Python backend unavailable at ${BACKEND_BASE_URL}: ${err.message}`
+        message: `FastAPI Python backend unavailable: ${err.message}`
       },
       { status: 503 }
     );

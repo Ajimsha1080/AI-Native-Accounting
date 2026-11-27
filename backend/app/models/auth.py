@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -47,10 +47,10 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name_en: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name_ar: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    role: Mapped[str] = mapped_column(
-        String(50), default="accountant"
-    )  # owner, cfo, tax_agent, accountant, auditor
+    role: Mapped[str] = mapped_column(String(50), default="ACCOUNTANT")
     totp_secret_encrypted: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    totp_last_used_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    totp_key_id: Mapped[str] = mapped_column(String(32), default="v1")
     is_2fa_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -69,8 +69,8 @@ class SessionRecord(Base):
     session_token_hash: Mapped[str] = mapped_column(
         String(64), nullable=False, unique=True, index=True
     )
-    role: Mapped[str] = mapped_column(String(50), default="accountant")
+    role: Mapped[str] = mapped_column(String(50), default="ACCOUNTANT")
     is_revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    issued_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
