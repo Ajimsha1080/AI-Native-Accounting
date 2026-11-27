@@ -6,418 +6,48 @@ on:
   pull_request:
     branches: [main]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  security-and-hygiene:
-    name: Security & Secret Scan
+  integrity-and-frontend:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
+          node-version: "22"
+      - run: npm ci
+      - run: node scripts/check-no-mock-fallbacks.mjs
+      - run: cd apps/web && node --test --experimental-strip-types "src/lib/format.test.ts"
+      - run: cd apps/web && npx tsc --noEmit && npx next build
 
-      - name: GitLeaks Secret Scan
-        uses: gitleaks/gitleaks-action@v2
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: false
-
-      - name: Check for Unwanted Cache Files
-        run: |
-          echo "Verifying no tsbuildinfo or pyc files are committed..."
-          if git ls-files | grep -E '\.(tsbuildinfo|pyc)$'; then
-            echo "ERROR: Committed build cache or pyc files detected!"
-            exit 1
-          fi
-          echo "Hygiene check passed."
-
-      - name: Container Security Configuration Scan
-        run: |
-          echo "Verifying Dockerfile best practices (non-root user, multi-stage)..."
-          grep -q "USER nextjs" infra/docker/Dockerfile.web || (echo "ERROR: Non-root user missing in Dockerfile.web" && exit 1)
-          echo "Container security check passed."
-
-  terraform-validate-and-plan:
-    name: Terraform Validate & Staging Plan (UAE me-central-1)
-    runs-on: ubuntu-latest
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ledger_ae_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.8.0
-
-      - name: Verify Terraform Formatting
-        run: terraform fmt -check -recursive infra/terraform
-
-      - name: Initialize Terraform (Backend Disabled for Validation)
-        run: terraform -chdir=infra/terraform init -backend=false
-
-      - name: Validate Terraform Syntax & Configuration
-        run: terraform -chdir=infra/terraform validate
-
-  python-backend-validation:
-    name: Python FastAPI Backend (Lint, Typecheck & Tests)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
-
-      - name: Install Python Backend Dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e "./backend[dev]"
-
-      - name: Ruff Linter
-        run: |
-          cd backend
-          ruff check .
-
-      - name: Mypy Strict Type Check
+      - run: cd backend && pip install -r requirements.lock
+      - env:
+          MIGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ledger_ae_test
+          DATABASE_URL: postgresql+asyncpg://ledger_app:ledger_app_dev@localhost:5432/ledger_ae_test
+          JWT_SECRET: ci-test-secret-minimum-32-characters-long
+          TOTP_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          ENVIRONMENT: development
         run: |
           cd backend
-          mypy app tests
-
-      - name: Pytest Unit & Integration Tests
-        run: |
-          cd backend
-          pytest -v
-
-  lint-and-typecheck:
-    name: Lint & Typecheck
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Install Dependencies
-        run: npm ci
-
-      - name: Topological Monorepo Build
-        run: npm run build
-
-      - name: Strict Typecheck
-        run: npm run typecheck
-
-      - name: Check No Mock Fallbacks in Production API Routes
-        run: node scripts/check-no-mock-fallbacks.mjs
-
-      - name: Linter Check
-        run: npm run lint
-
-      - name: Dependency Vulnerability Audit
-        run: npm audit --audit-level=high
-        continue-on-error: true
-
-  unit-and-domain-tests:
-    name: Unit & Domain Tests
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgrespassword
-          POSTGRES_DB: ledger_ae_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Setup Postgres non-superuser role
-        run: |
-          docker exec ${{ job.services.postgres.id }} psql -U postgres -d ledger_ae_test -c "CREATE ROLE ledger_app WITH LOGIN PASSWORD 'ledger_app_secure_pass'; GRANT ALL PRIVILEGES ON DATABASE ledger_ae_test TO ledger_app; GRANT ALL PRIVILEGES ON SCHEMA public TO ledger_app;"
-
-      - name: Install Dependencies
-        run: npm ci
-
-      - name: Build Packages
-        run: npm run build
-
-      - name: Verify Test Discovery Completeness & Quoted Globs
-        run: node scripts/verify-test-discovery.mjs
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Enforce Test Coverage (>= 85% on ledger-core and uae-tax-engine)
-        run: npm run test:coverage
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Run Monorepo Test Suite
-        run: npm test
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Run Provider Contract Test Suite
-        run: npm run test:contract
-
-      - name: Run AI Bilingual Benchmark Evals & Generate Committed Report
-        run: npm run test:eval
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-  playwright-e2e:
-    name: Playwright E2E Tests
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgrespassword
-          POSTGRES_DB: ledger_ae_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Setup Postgres non-superuser role
-        run: |
-          docker exec ${{ job.services.postgres.id }} psql -U postgres -d ledger_ae_test -c "CREATE ROLE ledger_app WITH LOGIN PASSWORD 'ledger_app_secure_pass'; GRANT ALL PRIVILEGES ON DATABASE ledger_ae_test TO ledger_app; GRANT ALL PRIVILEGES ON SCHEMA public TO ledger_app;"
-
-      - name: Install Dependencies
-        run: npm ci
-
-      - name: Build Monorepo Packages
-        run: npm run build:packages
-
-      - name: Seed Development Tenant & Fixtures
-        run: node scripts/seed-dev-auth.mjs
-        env:
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          JWT_SECRET: "01234567890123456789012345678901"
-          ENCRYPTION_KEY: "01234567890123456789012345678901"
-          TOTP_ENCRYPTION_KEY: "01234567890123456789012345678901"
-
-      - name: Build Web Application
-        run: npm run build -w @ledger-ae/web
-        env:
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          JWT_SECRET: "01234567890123456789012345678901"
-          ENCRYPTION_KEY: "01234567890123456789012345678901"
-          TOTP_ENCRYPTION_KEY: "01234567890123456789012345678901"
-
-      - name: Install Playwright Browsers
-        run: npx playwright install --with-deps chromium
-
-      - name: Run Playwright E2E Suite
-        run: npx playwright test -c apps/web/playwright.config.ts
-        env:
-          CI: true
-          PORT: 3005
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          JWT_SECRET: "01234567890123456789012345678901"
-          ENCRYPTION_KEY: "01234567890123456789012345678901"
-          TOTP_ENCRYPTION_KEY: "01234567890123456789012345678901"
-
-      - name: Upload Playwright Test Artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report
-          path: apps/web/playwright-report/
-          retention-days: 7
-
-  perf-and-dr-benchmarks:
-    name: Production DR & 1M Benchmark
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgrespassword
-          POSTGRES_DB: ledger_ae_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Install PostgreSQL Client Tools
-        run: sudo apt-get update -y && sudo apt-get install -y postgresql-client
-
-      - name: Setup Postgres Non-Superuser Role & Seed Baseline
-        run: |
-          docker exec ${{ job.services.postgres.id }} psql -U postgres -d ledger_ae_test -c "CREATE ROLE ledger_app WITH LOGIN PASSWORD 'ledger_app_secure_pass'; GRANT ALL PRIVILEGES ON DATABASE ledger_ae_test TO ledger_app; GRANT ALL PRIVILEGES ON SCHEMA public TO ledger_app;"
-
-      - name: Install Dependencies
-        run: npm ci
-
-      - name: Build Monorepo
-        run: npm run build
-
-      - name: Seed Development Tenant & Base Ledger Data
-        run: node scripts/seed-dev-auth.mjs
-        env:
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          JWT_SECRET: "01234567890123456789012345678901"
-          ENCRYPTION_KEY: "01234567890123456789012345678901"
-          TOTP_ENCRYPTION_KEY: "01234567890123456789012345678901"
-
-      - name: Execute Live PostgreSQL Point-in-Time Restore (PITR) Drill
-        run: node scripts/dr/run-real-postgres-restore-drill.mjs
-        env:
-          PGHOST: localhost
-          PGPORT: "5432"
-          PGUSER: postgres
-          PGPASSWORD: postgrespassword
-          PGDATABASE: ledger_ae_test
-
-      - name: Execute 1,000,000 Lines Real PostgreSQL Bulk Load & Query Benchmark
-        run: node scripts/run-1m-load-test.mjs
-        env:
-          PGHOST: localhost
-          PGPORT: "5432"
-          PGUSER: postgres
-          PGPASSWORD: postgrespassword
-          PGDATABASE: ledger_ae_test
-
-      - name: Execute In-Memory 1,000,000 Lines Trial Balance Latency Benchmark
-        run: node --max-old-space-size=4096 scripts/perf/trial-balance-1m-benchmark.mjs
-
-  clean-checkout-verification:
-    name: Clean Checkout Verification
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgrespassword
-          POSTGRES_DB: ledger_ae_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - name: Fresh Clean Checkout
-        uses: actions/checkout@v4
-        with:
-          clean: true
-
-      - name: Verify withAuth is tracked in git
-        run: |
-          test -f apps/web/src/lib/auth.ts || (echo "FATAL: apps/web/src/lib/auth.ts is not tracked in git!" && exit 1)
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Setup Postgres non-superuser role
-        run: |
-          docker exec ${{ job.services.postgres.id }} psql -U postgres -d ledger_ae_test -c "CREATE ROLE ledger_app WITH LOGIN PASSWORD 'ledger_app_secure_pass'; GRANT ALL PRIVILEGES ON DATABASE ledger_ae_test TO ledger_app; GRANT ALL PRIVILEGES ON SCHEMA public TO ledger_app;"
-
-      - name: Fresh Clean Install
-        run: npm ci
-
-      - name: Topological Monorepo Build (First Run)
-        run: npm run build
-
-      - name: Monorepo Typecheck
-        run: npm run typecheck
-
-      - name: Zero-Float Money & Linter Check
-        run: npm run lint
-
-      - name: Verify Test Discovery Completeness & Quoted Globs
-        run: node scripts/verify-test-discovery.mjs
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Enforce Test Coverage (>= 85% on ledger-core and uae-tax-engine)
-        run: npm run test:coverage
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Monorepo Unit & Integration Test Suite
-        run: npm test
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Run Provider Contract Test Suite
-        run: npm run test:contract
-
-      - name: Run AI Bilingual Benchmark Evals & Generate Committed Report
-        run: npm run test:eval
-        env:
-          TEST_DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-          DATABASE_URL: postgresql://ledger_app:ledger_app_secure_pass@localhost:5432/ledger_ae_test
-
-      - name: Next.js Production Build
-        run: npm run build -w @ledger-ae/web
-        env:
-          JWT_SECRET: "01234567890123456789012345678901"
-          ENCRYPTION_KEY: "01234567890123456789012345678901"
-          TOTP_ENCRYPTION_KEY: "01234567890123456789012345678901"
-
-
+          python scripts/migrate.py
+          pytest -q

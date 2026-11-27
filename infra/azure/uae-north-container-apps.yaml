@@ -1,0 +1,58 @@
+# Azure Container Apps Deployment Specification (UAE North - uaenorth)
+# Data residency: All PostgreSQL, object storage, and AI inference endpoints pinned to uaenorth.
+apiVersion: 2024-03-01
+location: uaenorth
+properties:
+  environmentId: ${AZURE_CONTAINER_APPS_ENV_ID}
+  configuration:
+    ingress:
+      external: true
+      targetPort: 3005
+      transport: auto
+    secrets:
+      - name: database-url
+        value: ${DATABASE_URL}
+      - name: jwt-secret
+        value: ${JWT_SECRET}
+      - name: totp-encryption-key
+        value: ${TOTP_ENCRYPTION_KEY}
+  template:
+    containers:
+      - name: ledger-ae-web
+        image: ${ACR_LOGIN_SERVER}/ledger-ae-web:${IMAGE_TAG}
+        env:
+          - name: NODE_ENV
+            value: production
+          - name: BACKEND_API_URL
+            value: http://localhost:8080
+        resources:
+          cpu: 1.0
+          memory: 2.0Gi
+      - name: ledger-ae-backend
+        image: ${ACR_LOGIN_SERVER}/ledger-ae-backend:${IMAGE_TAG}
+        env:
+          - name: ENVIRONMENT
+            value: production
+          - name: PORT
+            value: "8080"
+          - name: DATABASE_URL
+            secretRef: database-url
+          - name: JWT_SECRET
+            secretRef: jwt-secret
+          - name: TOTP_ENCRYPTION_KEY
+            secretRef: totp-encryption-key
+        probes:
+          - type: Liveness
+            httpGet:
+              path: /health
+              port: 8080
+          - type: Readiness
+            httpGet:
+              path: /ready
+              port: 8080
+        resources:
+          cpu: 1.0
+          memory: 2.0Gi
+    scale:
+      minReplicas: 2
+      maxReplicas: 10

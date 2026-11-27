@@ -102,6 +102,23 @@ async def health_check():
     }
 
 
+@app.get("/ready")
+@app.get("/api/ready")
+async def readiness_check():
+    from sqlalchemy import text
+    from app.db.session import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+        return {"status": "ready", "database": "ok"}
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "database": "unavailable"},
+        )
+
+
 # Mount v1 API router
 app.include_router(api_router, prefix="/api/v1")
 
