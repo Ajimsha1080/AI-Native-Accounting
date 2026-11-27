@@ -1,13 +1,28 @@
 import { notFound } from 'next/navigation';
 import { NextIntlClientProvider } from 'next-intl';
+import { Inter, IBM_Plex_Sans_Arabic } from 'next/font/google';
 import { ReactNode } from 'react';
+import type { Metadata } from 'next';
+import { ToastProvider } from '@/components/ui/Toast';
 import '../globals.css';
 
-import type { Metadata } from 'next';
+const inter = Inter({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-inter',
+  display: 'swap',
+});
+
+const ibmPlexArabic = IBM_Plex_Sans_Arabic({
+  subsets: ['arabic', 'latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-ibm-plex-arabic',
+  display: 'swap',
+});
 
 export const metadata: Metadata = {
-  title: 'LedgerAE - UAE Enterprise Financial Platform',
-  description: 'AI-Native Enterprise Financial Management for UAE Groups'
+  title: 'LedgerAE — UAE Corporate Accounting',
+  description: 'UAE corporate accounting, FTA VAT 201, and double-entry ledger control',
 };
 
 const locales = ['en', 'ar'];
@@ -18,7 +33,7 @@ export function generateStaticParams() {
 
 export default async function RootLayout({
   children,
-  params
+  params,
 }: {
   children: ReactNode;
   params: Promise<{ locale: string }>;
@@ -29,25 +44,17 @@ export default async function RootLayout({
   let messages;
   try {
     messages = (await import(`../../messages/${locale}.json`)).default;
-  } catch (error) {
+  } catch {
     notFound();
   }
 
   const dir = locale === 'ar' ? 'rtl' : 'ltr';
 
   return (
-    <html lang={locale} dir={dir}>
-      <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap"
-          rel="stylesheet"
-        />
-      </head>
-      <body className={`antialiased ${locale === 'ar' ? 'font-arabic' : 'font-sans'}`}>
+    <html lang={locale} dir={dir} className={`${inter.variable} ${ibmPlexArabic.variable}`}>
+      <body className={`antialiased bg-canvas text-ink ${locale === 'ar' ? 'font-arabic' : 'font-sans'}`}>
         <NextIntlClientProvider locale={locale} messages={messages}>
-          {children}
+          <ToastProvider>{children}</ToastProvider>
         </NextIntlClientProvider>
       </body>
     </html>

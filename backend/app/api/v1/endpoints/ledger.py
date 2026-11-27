@@ -29,7 +29,7 @@ async def get_dashboard_metrics(
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
     # Resolve entity
-    if not entity_id:
+    if not entity_id or entity_id == "group":
         stmt = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
         res = await db.execute(stmt)
         ent = res.scalar_one_or_none()
@@ -115,7 +115,7 @@ async def get_accounts(
     repo = LedgerRepository(db)
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
-    if not entity_id:
+    if not entity_id or entity_id == "group":
         stmt = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
         res = await db.execute(stmt)
         ent = res.scalar_one_or_none()
@@ -136,7 +136,7 @@ async def get_journals(
     repo = LedgerRepository(db)
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
-    if not entity_id:
+    if not entity_id or entity_id == "group":
         stmt = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
         res = await db.execute(stmt)
         ent = res.scalar_one_or_none()
@@ -367,7 +367,7 @@ async def get_vat_201_return(
     repo = LedgerRepository(db)
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
-    if not entity_id:
+    if not entity_id or entity_id == "group":
         stmt = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
         ent = (await db.execute(stmt)).scalar_one_or_none()
         if not ent:

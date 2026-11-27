@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db_session
+from app.api.deps import get_current_user_claims, get_db_session, get_tenant_db
 from app.core.config import settings
 from app.core.exceptions import AuthException
 from app.core.security import (
@@ -314,3 +314,72 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
     response.delete_cookie(key="ledger_session", path="/")
     response.delete_cookie(key="ledger_csrf", path="/")
     return {"success": True, "message": "Logged out successfully."}
+
+
+@router.get("/me")
+async def get_me(
+    claims: dict = Depends(get_current_user_claims),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Returns the authenticated user, active tenant, and legal entities from PostgreSQL."""
+    tid = claims["tenant_id"]
+    uid = claims["sub"]
+    user_row = (
+        await db.execute(
+            text("SELECT id, email, full_name_en, role FROM users WHERE id = :uid AND tenant_id = :tid"),
+            {"uid": uid, "tid": tid},
+        )
+    ).fetchone()
+    tenant_row = (
+        await db.execute(
+            text("SELECT id, name_en, slug FROM tenants WHERE id = :tid"),
+            {"tid": tid},
+        )
+    ).fetchone()
+    entity_rows = (
+        await db.execute(
+            text(
+                "SELECT id, legal_name_en, legal_name_ar, vat_trn, jurisdiction, is_vat_registered "
+                "FROM legal_entities WHERE tenant_id = :tid AND is_active = true ORDER BY legal_name_en"
+            ),
+            {"tid": tid},
+        )
+    ).fetchall()
+    period_row = (
+        await db.execute(
+            text(
+                "SELECT period_name, status FROM accounting_periods "
+                "WHERE tenant_id = :tid ORDER BY start_date DESC LIMIT 1"
+            ),
+            {"tid": tid},
+        )
+    ).fetchone()
+    return {
+        "user": {
+            "id": str(user_row[0]) if user_row else uid,
+            "email": user_row[1] if user_row else "",
+            "fullName": user_row[2] if user_row else "",
+            "role": user_row[3] if user_row else claims.get("role", "VIEWER"),
+        },
+        "tenant": {
+            "id": str(tenant_row[0]) if tenant_row else tid,
+            "name": tenant_row[1] if tenant_row else "",
+            "slug": tenant_row[2] if tenant_row else "",
+        },
+        "entities": [
+            {
+                "id": str(r[0]),
+                "tenantId": tid,
+                "name": r[1],
+                "nameAr": r[2] or r[1],
+                "trn": r[3] or "",
+                "jurisdiction": r[4] or "MAINLAND",
+                "isVatRegistered": bool(r[5]),
+            }
+            for r in entity_rows
+        ],
+        "currentPeriod": {
+            "name": period_row[0] if period_row else "",
+            "status": period_row[1] if period_row else "OPEN",
+        },
+    }

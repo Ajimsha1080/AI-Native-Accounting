@@ -1,352 +1,275 @@
 'use client';
 
-import React, { useEffect, useState, useMemo, Suspense } from 'react';
-import { StateContainer } from '@/components/StateContainer';
-import { formatMinorUnits } from '@/lib/money';
+import React, { useMemo, useState } from 'react';
+import { useLocale, useTranslations } from 'next-intl';
+import { useApp } from '@/context/AppContext';
+import { apiFetch, useApi } from '@/lib/use-api';
+import { formatDate } from '@/lib/format';
 import {
-  FileSpreadsheet,
-  Building,
-  Calendar,
-  ShieldCheck,
-  ChevronRight,
-  X,
-  FileText,
-  Search,
-  ExternalLink,
-  Printer
-} from 'lucide-react';
+  Button,
+  Card,
+  ErrorState,
+  Money,
+  PageHeader,
+  Skeleton,
+  StatusBadge,
+  useToast,
+} from '@/components/ui';
 
-interface VatBoxDrilldownLine {
-  voucherNumber: string;
-  date: string;
-  counterparty: string;
-  counterpartyTrn: string;
-  description: string;
-  netMinorUnits: string;
-  vatMinorUnits: string;
+interface VatBoxValue {
+  amount_fils?: number;
+  vat_fils?: number;
+  adjustment_fils?: number;
 }
 
-interface Vat201Box {
-  boxNumber: string;
-  titleEn: string;
-  titleAr: string;
-  netAmountMinorUnits: string;
-  vatAmountMinorUnits: string;
-  recoverableVatMinorUnits?: string;
-  adjustmentMinorUnits?: string;
-  isTotalBox?: boolean;
-  drilldownLines: VatBoxDrilldownLine[];
+interface Vat201Response {
+  entityName?: string;
+  trn?: string;
+  periodStart?: string;
+  periodEnd?: string;
+  dueDate?: string;
+  box1_emirates?: Record<string, VatBoxValue>;
+  box2_tourist_refunds?: VatBoxValue;
+  box3_rcm_output?: VatBoxValue;
+  box4_zero_rated?: VatBoxValue;
+  box5_exempt?: VatBoxValue;
+  box6_imports?: VatBoxValue;
+  box7_import_adjustments?: VatBoxValue;
+  box8_total_output?: VatBoxValue;
+  box9_standard_expenses?: VatBoxValue;
+  box10_rcm_expenses?: VatBoxValue;
+  box11_total_recoverable?: VatBoxValue;
+  box12_total_due_fils?: number;
+  box13_total_recoverable_fils?: number;
+  box14_net_tax_payable_fils?: number;
 }
 
-interface Vat201ReturnData {
-  trn: string;
-  taxablePersonNameEn: string;
-  taxablePersonNameAr: string;
-  taxPeriod: string;
-  dueDate: string;
-  boxes: Vat201Box[];
-  summary: {
-    totalOutputVatDueMinorUnits: string;
-    totalRecoverableVatMinorUnits: string;
-    payableTaxMinorUnits: string;
-    reclaimedTaxMinorUnits: string;
-    netPayableTaxMinorUnits: string;
-  };
-}
+const EMIRATE_BOXES: Array<{ key: string; box: string; label: string }> = [
+  { key: 'ABU_DHABI', box: '1a', label: 'Standard rated supplies — Abu Dhabi' },
+  { key: 'DUBAI', box: '1b', label: 'Standard rated supplies — Dubai' },
+  { key: 'SHARJAH', box: '1c', label: 'Standard rated supplies — Sharjah' },
+  { key: 'AJMAN', box: '1d', label: 'Standard rated supplies — Ajman' },
+  { key: 'UMM_AL_QUWAIN', box: '1e', label: 'Standard rated supplies — Umm Al Quwain' },
+  { key: 'RAS_AL_KHAIMAH', box: '1f', label: 'Standard rated supplies — Ras Al Khaimah' },
+  { key: 'FUJAIRAH', box: '1g', label: 'Standard rated supplies — Fujairah' },
+];
 
-function Vat201View({ params }: { params: Promise<{ locale: string }> }) {
-  const [locale, setLocale] = useState<'en' | 'ar'>('en');
-  useEffect(() => {
-    params.then((p) => setLocale(p.locale as 'en' | 'ar'));
-  }, [params]);
+export default function Vat201Page() {
+  const locale = useLocale();
+  const t = useTranslations('ui.vat');
+  const { entity, availableEntities } = useApp();
+  const { toast } = useToast();
 
-  const [vatData, setVatData] = useState<Vat201ReturnData | null>(null);
-  const [selectedBox, setSelectedBox] = useState<Vat201Box | null>(null);
-  const [drilldownSearch, setDrilldownSearch] = useState('');
-  const [isLoading, setIsLoading] = useState(true);
-  const [isError, setIsError] = useState(false);
+  const [snapshotId, setSnapshotId] = useState<string | null>(null);
+  const [status, setStatus] = useState<'DRAFT' | 'FINALISED'>('DRAFT');
+  const [saving, setSaving] = useState(false);
 
-  const fetchVat201 = async () => {
-    setIsLoading(true);
-    setIsError(false);
+  const targetEntityId =
+    entity?.id && entity.id !== 'group'
+      ? entity.id
+      : availableEntities.find((e) => e.id !== 'group')?.id || '';
+
+  const vatApi = useApi<Vat201Response>(
+    targetEntityId ? `/api/v1/tax/vat201?entity_id=${encodeURIComponent(targetEntityId)}` : null
+  );
+
+  const rows = useMemo(() => {
+    const d = vatApi.data;
+    if (!d) return [];
+    const em = d.box1_emirates || {};
+    return [
+      ...EMIRATE_BOXES.map((item) => ({
+        box: item.box,
+        label: item.label,
+        amount: em[item.key]?.amount_fils ?? 0,
+        vat: em[item.key]?.vat_fils ?? 0,
+        adj: em[item.key]?.adjustment_fils ?? 0,
+      })),
+      {
+        box: '2',
+        label: 'Tax refunds provided to tourists',
+        amount: d.box2_tourist_refunds?.amount_fils ?? 0,
+        vat: d.box2_tourist_refunds?.vat_fils ?? 0,
+        adj: 0,
+      },
+      {
+        box: '3',
+        label: 'Supplies subject to reverse charge provisions',
+        amount: d.box3_rcm_output?.amount_fils ?? 0,
+        vat: d.box3_rcm_output?.vat_fils ?? 0,
+        adj: 0,
+      },
+      {
+        box: '4',
+        label: 'Zero-rated supplies',
+        amount: d.box4_zero_rated?.amount_fils ?? 0,
+        vat: 0,
+        adj: 0,
+      },
+      {
+        box: '5',
+        label: 'Exempt supplies',
+        amount: d.box5_exempt?.amount_fils ?? 0,
+        vat: 0,
+        adj: 0,
+      },
+      {
+        box: '6',
+        label: 'Goods imported into the UAE',
+        amount: d.box6_imports?.amount_fils ?? 0,
+        vat: d.box6_imports?.vat_fils ?? 0,
+        adj: 0,
+      },
+      {
+        box: '7',
+        label: 'Adjustments to goods imported into the UAE',
+        amount: d.box7_import_adjustments?.amount_fils ?? 0,
+        vat: d.box7_import_adjustments?.vat_fils ?? 0,
+        adj: 0,
+      },
+      {
+        box: '9',
+        label: 'Standard rated expenses',
+        amount: d.box9_standard_expenses?.amount_fils ?? 0,
+        vat: d.box9_standard_expenses?.vat_fils ?? 0,
+        adj: d.box9_standard_expenses?.adjustment_fils ?? 0,
+      },
+      {
+        box: '10',
+        label: 'Supplies subject to reverse charge (input)',
+        amount: d.box10_rcm_expenses?.amount_fils ?? 0,
+        vat: d.box10_rcm_expenses?.vat_fils ?? 0,
+        adj: 0,
+      },
+    ];
+  }, [vatApi.data]);
+
+  const handleSaveSnapshot = async () => {
+    if (!targetEntityId || !vatApi.data?.periodStart || !vatApi.data?.periodEnd) return;
+    setSaving(true);
     try {
-      const res = await fetch('/api/tax/vat201');
-      if (!res.ok) throw new Error('Failed to load VAT return');
-      const data = await res.json();
-      setVatData(data);
-    } catch {
-      setIsError(true);
+      const res = await apiFetch<{ id: string; status: 'DRAFT' | 'FINALISED' }>(
+        `/api/v1/tax/vat201/snapshot?entity_id=${encodeURIComponent(targetEntityId)}&period_start=${
+          vatApi.data.periodStart
+        }&period_end=${vatApi.data.periodEnd}`,
+        { method: 'POST' }
+      );
+      setSnapshotId(res.id);
+      setStatus(res.status);
+      toast({ title: t('snapshotSaved'), tone: 'success' });
+    } catch (err) {
+      toast({ title: err instanceof Error ? err.message : 'Unable to save snapshot', tone: 'error' });
     } finally {
-      setIsLoading(false);
+      setSaving(false);
     }
   };
 
-  useEffect(() => {
-    fetchVat201();
-  }, []);
-
-  const filteredDrilldown = useMemo(() => {
-    if (!selectedBox) return [];
-    if (!drilldownSearch) return selectedBox.drilldownLines;
-    const q = drilldownSearch.toLowerCase();
-    return selectedBox.drilldownLines.filter(
-      (l) =>
-        l.voucherNumber.toLowerCase().includes(q) ||
-        l.counterparty.toLowerCase().includes(q) ||
-        l.counterpartyTrn.includes(q) ||
-        l.description.toLowerCase().includes(q)
-    );
-  }, [selectedBox, drilldownSearch]);
+  const handleFinalise = async () => {
+    if (!snapshotId) return;
+    setSaving(true);
+    try {
+      await apiFetch(`/api/v1/tax/vat201/${encodeURIComponent(snapshotId)}/finalise`, { method: 'POST' });
+      setStatus('FINALISED');
+      toast({ title: t('returnFinalised'), tone: 'success' });
+    } catch (err) {
+      toast({ title: err instanceof Error ? err.message : 'Unable to finalise return', tone: 'error' });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
-    <div className="space-y-6">
-      {/* Top Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-5 rounded-2xl bg-slate-900 border border-slate-800">
-        <div>
+    <div className="space-y-5">
+      <PageHeader
+        title={t('title')}
+        description={t('subtitle')}
+        meta={
+          vatApi.data && (
+            <>
+              <StatusBadge status={status} />
+              {vatApi.data.trn && (
+                <span className="num">
+                  {t('trnLabel')}: {vatApi.data.trn}
+                </span>
+              )}
+              {vatApi.data.dueDate && (
+                <span>
+                  {t('dueDateLabel')}: {formatDate(vatApi.data.dueDate, locale)}
+                </span>
+              )}
+            </>
+          )
+        }
+        actions={
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-bold text-amber-400 uppercase tracking-widest">
-              Federal Tax Authority (FTA) Official Return
-            </span>
-          </div>
-          <h1 className="text-xl font-black text-white flex items-center gap-2 mt-0.5">
-            <FileSpreadsheet className="w-5 h-5 text-emerald-400" />
-            <span>
-              {locale === 'ar'
-                ? 'إقرار ضريبة القيمة المضافة - نموذج 201'
-                : 'VAT 201 Return (Federal Tax Authority)'}
-            </span>
-          </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            {locale === 'ar'
-              ? 'نموذج الإقرار الضريبي الرسمي مع إمكانية التدقيق والتعمق اللحظي من كل خانة إلى القيود المصدرية'
-              : 'Interactive 14-box statutory return with point-in-time source voucher lineage'}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => window.print()}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-bold transition flex items-center gap-1.5"
-          >
-            <Printer className="w-4 h-4" />
-            <span>{locale === 'ar' ? 'طباعة الإقرار' : 'Print Return'}</span>
-          </button>
-          <div className="px-3 py-1.5 rounded-xl bg-emerald-950/80 border border-emerald-800 text-emerald-300 text-xs font-bold flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <span>Audit Invariant: 0 Fils Discrepancy</span>
-          </div>
-        </div>
-      </div>
-
-      <StateContainer isLoading={isLoading} isError={isError} isEmpty={!vatData} onRetry={fetchVat201}>
-        {vatData && (
-          <div className="space-y-6">
-            {/* Entity & Filing Details Card */}
-            <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-              <div>
-                <span className="text-slate-500 block text-[10px]">TAXABLE PERSON / TRN</span>
-                <strong className="text-white text-xs">{vatData.taxablePersonNameEn}</strong>
-                <span className="font-mono text-emerald-400 block text-[11px]">TRN: {vatData.trn}</span>
-              </div>
-              <div>
-                <span className="text-slate-500 block text-[10px]">TAX PERIOD</span>
-                <strong className="text-white text-xs">{vatData.taxPeriod}</strong>
-              </div>
-              <div>
-                <span className="text-slate-500 block text-[10px]">STATUTORY DUE DATE</span>
-                <strong className="text-amber-400 text-xs">{vatData.dueDate}</strong>
-              </div>
-              <div>
-                <span className="text-slate-500 block text-[10px]">NET FTA LIABILITY (BOX 14)</span>
-                <strong className="text-emerald-400 text-base font-black">
-                  {formatMinorUnits(vatData?.summary?.netPayableTaxMinorUnits, { locale })}
-                </strong>
-              </div>
-            </div>
-
-            {/* 14-Box Statutory Table */}
-            <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/60 shadow-xl">
-              <table className="w-full text-start text-xs border-collapse">
-                <thead className="bg-slate-950 border-b border-slate-800 text-slate-400 font-bold">
-                  <tr>
-                    <th className="p-3.5 ps-5 text-start w-20">Box #</th>
-                    <th className="p-3.5 text-start">Description of Supply / Deduction</th>
-                    <th className="p-3.5 text-end w-44">Net Amount (AED)</th>
-                    <th className="p-3.5 text-end w-44">VAT Amount (AED)</th>
-                    <th className="p-3.5 text-center w-28 pe-5">Drill-Down</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {(vatData?.boxes || []).map((box) => (
-                    <tr
-                      key={box.boxNumber}
-                      onClick={() => box.drilldownLines && box.drilldownLines.length > 0 && setSelectedBox(box)}
-                      className={`transition ${
-                        box.isTotalBox
-                          ? 'bg-slate-950/70 font-bold border-t-2 border-slate-700'
-                          : box.drilldownLines && box.drilldownLines.length > 0
-                          ? 'hover:bg-slate-800/50 cursor-pointer'
-                          : 'opacity-70'
-                      }`}
-                    >
-                      <td className="p-3.5 ps-5 font-mono font-bold text-white">
-                        <span
-                          className={`px-2 py-0.5 rounded text-[11px] border ${
-                            box.isTotalBox
-                              ? 'bg-amber-950 border-amber-800 text-amber-300'
-                              : 'bg-slate-900 border-slate-800 text-emerald-400'
-                          }`}
-                        >
-                          Box {box.boxNumber}
-                        </span>
-                      </td>
-                      <td className="p-3.5">
-                        <div className="font-semibold text-white">
-                          {locale === 'ar' ? box.titleAr : box.titleEn}
-                        </div>
-                        <div className="text-[10px] text-slate-500">
-                          {locale === 'ar' ? box.titleEn : box.titleAr}
-                        </div>
-                      </td>
-                      <td className="p-3.5 text-end font-mono text-slate-200">
-                        {box.netAmountMinorUnits !== '0'
-                          ? formatMinorUnits(box.netAmountMinorUnits, { locale })
-                          : 'AED 0.00'}
-                      </td>
-                      <td className="p-3.5 text-end font-mono font-bold text-emerald-400">
-                        {formatMinorUnits(box.vatAmountMinorUnits, { locale })}
-                      </td>
-                      <td className="p-3.5 pe-5 text-center">
-                        {box.drilldownLines.length > 0 ? (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedBox(box);
-                            }}
-                            className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 hover:text-slate-950 text-slate-300 font-bold text-[11px] transition inline-flex items-center gap-1 shadow"
-                          >
-                            <span>Inspect ({box.drilldownLines.length})</span>
-                            <ExternalLink className="w-3 h-3 rtl-mirror" />
-                          </button>
-                        ) : (
-                          <span className="text-[10px] text-slate-600">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Drill-down Lineage Modal */}
-            {selectedBox && (
-              <div
-                className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
-                role="dialog"
-                aria-modal="true"
-              >
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-4xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
-                  {/* Modal Header */}
-                  <div className="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded bg-emerald-950 border border-emerald-800 text-emerald-400 text-xs font-mono font-bold">
-                          Box {selectedBox.boxNumber}
-                        </span>
-                        <h3 className="text-sm font-black text-white">
-                          {locale === 'ar' ? selectedBox.titleAr : selectedBox.titleEn}
-                        </h3>
-                      </div>
-                      <p className="text-[11px] text-slate-400 mt-1">
-                        Source Audit Lineage: {selectedBox.drilldownLines.length} verified double-entry transactions
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => setSelectedBox(null)}
-                      className="p-1.5 rounded-lg border border-slate-800 hover:bg-slate-800 text-slate-400 hover:text-white transition"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-
-                  {/* Search Filter in Modal */}
-                  <div className="p-3 border-b border-slate-800 bg-slate-900/60">
-                    <div className="relative max-w-sm">
-                      <Search className="w-3.5 h-3.5 absolute start-2.5 top-2.5 text-slate-500" />
-                      <input
-                        value={drilldownSearch}
-                        onChange={(e) => setDrilldownSearch(e.target.value)}
-                        placeholder="Search voucher number, counterparty, TRN..."
-                        className="w-full bg-slate-950 border border-slate-800 rounded-lg ps-8 pe-3 py-1.5 text-xs text-white placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Drill-down Items Table */}
-                  <div className="overflow-y-auto flex-1 p-4">
-                    <table className="w-full text-xs text-start border-collapse">
-                      <thead className="bg-slate-950 border-b border-slate-800 text-slate-400">
-                        <tr>
-                          <th className="p-2.5 ps-3 text-start">Voucher No</th>
-                          <th className="p-2.5 text-start">Date</th>
-                          <th className="p-2.5 text-start">Counterparty & TRN</th>
-                          <th className="p-2.5 text-start">Description</th>
-                          <th className="p-2.5 text-end">Net (Fils)</th>
-                          <th className="p-2.5 pe-3 text-end">VAT (Fils)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/60">
-                        {filteredDrilldown.map((line) => (
-                          <tr key={line.voucherNumber} className="hover:bg-slate-800/40">
-                            <td className="p-2.5 ps-3 font-mono font-bold text-white">
-                              {line.voucherNumber}
-                            </td>
-                            <td className="p-2.5 text-slate-300">{line.date}</td>
-                            <td className="p-2.5">
-                              <div className="font-semibold text-white">{line.counterparty}</div>
-                              <span className="text-[10px] font-mono text-emerald-400">
-                                {line.counterpartyTrn}
-                              </span>
-                            </td>
-                            <td className="p-2.5 text-slate-300">{line.description}</td>
-                            <td className="p-2.5 text-end font-mono text-slate-200">
-                              {formatMinorUnits(line.netMinorUnits, { locale })}
-                            </td>
-                            <td className="p-2.5 pe-3 text-end font-mono font-bold text-emerald-400">
-                              {formatMinorUnits(line.vatMinorUnits, { locale })}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Modal Footer */}
-                  <div className="p-3 bg-slate-950 border-t border-slate-800 flex justify-between items-center text-xs">
-                    <span className="text-slate-400">
-                      Total Box VAT Amount: <strong className="text-white font-mono">{formatMinorUnits(selectedBox?.vatAmountMinorUnits, { locale })}</strong>
-                    </span>
-                    <button
-                      onClick={() => setSelectedBox(null)}
-                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold transition"
-                    >
-                      Close Drill-Down
-                    </button>
-                  </div>
-                </div>
-              </div>
+            <Button variant="secondary" size="sm" loading={saving} onClick={handleSaveSnapshot}>
+              {t('saveSnapshot')}
+            </Button>
+            {snapshotId && status === 'DRAFT' && (
+              <Button variant="primary" size="sm" loading={saving} onClick={handleFinalise}>
+                {t('finaliseReturn')}
+              </Button>
             )}
           </div>
-        )}
-      </StateContainer>
-    </div>
-  );
-}
+        }
+      />
 
-export default function Vat201Page({ params }: { params: Promise<{ locale: string }> }) {
-  return (
-    <Suspense fallback={<div className="p-8 text-slate-400">Loading FTA VAT 201 return...</div>}>
-      <Vat201View params={params} />
-    </Suspense>
+      <div className="rounded-[var(--radius-card)] border border-amber-200 bg-amber-50/60 px-4 py-3 text-xs text-ink-2">
+        {t('advisorNotice')}
+      </div>
+
+      {vatApi.loading ? (
+        <Card padding="md" className="space-y-3">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <Skeleton key={i} className="h-8 w-full" />
+          ))}
+        </Card>
+      ) : vatApi.error ? (
+        <ErrorState message={vatApi.error} onRetry={vatApi.reload} />
+      ) : (
+        <Card padding="none" className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-sm">
+              <thead className="bg-subtle border-b border-line">
+                <tr>
+                  <th className="px-4 py-2.5 text-start text-xs font-medium text-muted w-20">{t('boxCode')}</th>
+                  <th className="px-4 py-2.5 text-start text-xs font-medium text-muted">{t('boxDescription')}</th>
+                  <th className="px-4 py-2.5 text-end text-xs font-medium text-muted">{t('amountCol')}</th>
+                  <th className="px-4 py-2.5 text-end text-xs font-medium text-muted">{t('vatCol')}</th>
+                  <th className="px-4 py-2.5 text-end text-xs font-medium text-muted">{t('adjustmentCol')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {rows.map((r) => (
+                  <tr key={r.box} className="hover:bg-subtle/50">
+                    <td className="px-4 py-2.5 font-semibold text-ink num">{r.box}</td>
+                    <td className="px-4 py-2.5 text-ink">{r.label}</td>
+                    <td className="px-4 py-2.5 text-end">
+                      <Money fils={r.amount} />
+                    </td>
+                    <td className="px-4 py-2.5 text-end">
+                      <Money fils={r.vat} />
+                    </td>
+                    <td className="px-4 py-2.5 text-end">
+                      <Money fils={r.adj} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot className="border-t-2 border-line bg-subtle/60">
+                <tr>
+                  <td colSpan={3} className="px-4 py-3 text-sm font-semibold text-ink">
+                    {t('netPayable')}
+                  </td>
+                  <td colSpan={2} className="px-4 py-3 text-end text-base font-semibold">
+                    <Money fils={vatApi.data?.box14_net_tax_payable_fils ?? 0} />
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </Card>
+      )}
+    </div>
   );
 }

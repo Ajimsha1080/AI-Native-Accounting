@@ -169,6 +169,52 @@ async def _fetch_doc_lines(
     ]
 
 
+@router.get("/customers")
+async def list_customers(
+    entity_id: str | None = Query(None),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    stmt = select(Customer).where(Customer.tenant_id == uuid.UUID(claims["tenant_id"]), Customer.is_active == True)
+    if entity_id and entity_id != "group":
+        stmt = stmt.where(Customer.legal_entity_id == uuid.UUID(entity_id))
+    rows = (await db.execute(stmt.order_by(Customer.name_en))).scalars().all()
+    return [
+        {
+            "id": str(c.id),
+            "legalEntityId": str(c.legal_entity_id),
+            "customerNumber": c.customer_number,
+            "nameEn": c.name_en,
+            "nameAr": c.name_ar or c.name_en,
+            "trn": c.trn or "",
+        }
+        for c in rows
+    ]
+
+
+@router.get("/vendors")
+async def list_vendors(
+    entity_id: str | None = Query(None),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    stmt = select(Vendor).where(Vendor.tenant_id == uuid.UUID(claims["tenant_id"]), Vendor.is_active == True)
+    if entity_id and entity_id != "group":
+        stmt = stmt.where(Vendor.legal_entity_id == uuid.UUID(entity_id))
+    rows = (await db.execute(stmt.order_by(Vendor.name_en))).scalars().all()
+    return [
+        {
+            "id": str(v.id),
+            "legalEntityId": str(v.legal_entity_id),
+            "vendorNumber": v.vendor_number,
+            "nameEn": v.name_en,
+            "nameAr": v.name_ar or v.name_en,
+            "trn": v.trn or "",
+        }
+        for v in rows
+    ]
+
+
 # 1. Invoicing (Sales)
 @router.get("/invoicing")
 async def list_invoices(
