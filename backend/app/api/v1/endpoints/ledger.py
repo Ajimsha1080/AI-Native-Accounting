@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import UTC, date, datetime
 from typing import Any
@@ -10,10 +11,11 @@ from app.api.deps import check_idempotency, get_tenant_db, store_idempotency
 from app.core.exceptions import PeriodLockedException, UnbalancedJournalException
 from app.core.rbac import Permission, require_permission
 from app.models.auth import LegalEntity
-from app.models.ledger import Account, AccountingPeriod
+from app.models.ledger import Account
 from app.repositories.ledger_repository import LedgerRepository
 from app.schemas.ledger import PostJournalRequest, PostJournalResponse
 
+logger = logging.getLogger("ledger_ae.ledger")
 router = APIRouter(tags=["Ledger & Tax"])
 
 
@@ -209,83 +211,68 @@ async def post_journal(
             journal={"voucherNumber": f"DFT-{now_str}", "status": "DRAFT"},
         )
 
-    # Resolve entity_id
+    # Resolve entity strictly within tenant
     if req.entity_id:
         entity_uuid = uuid.UUID(req.entity_id)
     else:
         stmt_ent = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
-        res_ent = await db.execute(stmt_ent)
-        entity_uuid = res_ent.scalar_one_or_none() or uuid.UUID(
-            "00000000-0000-0000-0000-000000000001"
-        )
+        ent = (await db.execute(stmt_ent)).scalar_one_or_none()
+        if not ent:
+            raise HTTPException(status_code=422, detail="No legal entity found for tenant.")
+        entity_uuid = ent
 
-    # Resolve period_id
-    if req.period_id:
-        period_uuid = uuid.UUID(req.period_id)
-    else:
-        stmt_per = (
-            select(AccountingPeriod.id)
-            .where(
-                AccountingPeriod.tenant_id == tenant_uuid,
-                AccountingPeriod.is_hard_locked.is_(False),
-            )
-            .limit(1)
-        )
-        res_per = await db.execute(stmt_per)
-        resolved_period: uuid.UUID | None = res_per.scalar_one_or_none()
-        if not resolved_period:
-            stmt_per_any = (
-                select(AccountingPeriod.id)
-                .where(AccountingPeriod.tenant_id == tenant_uuid)
-                .limit(1)
-            )
-            res_per_any = await db.execute(stmt_per_any)
-            resolved_period = res_per_any.scalar_one_or_none()
-        period_uuid = resolved_period or uuid.UUID("00000000-0000-0000-0000-000000000002")
+    period_uuid = uuid.UUID(req.period_id) if req.period_id else None
 
-    # Resolve entry metadata
-    entry_number = req.entry_number or f"JV-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
+    # Resolve entry metadata (entry_number=None triggers gapless counter in repo)
+    entry_number = req.entry_number or None
     raw_date = (req.journal or {}).get("date") or req.entry_date
     try:
         entry_dt = date.fromisoformat(raw_date) if raw_date else datetime.now(UTC).date()
     except ValueError:
-        entry_dt = datetime.now(UTC).date()
+        raise HTTPException(status_code=422, detail="Invalid entry_date format. Use YYYY-MM-DD.")
 
     narration = req.narration or (req.journal or {}).get("description") or "Manual Journal Entry"
 
-    # Resolve lines
+    # Resolve lines strictly by accountCode or account_id within (tenant_uuid, entity_uuid)
     if req.journal and "lines" in req.journal:
-        stmt_accs = select(Account).where(Account.tenant_id == tenant_uuid)
-        res_accs = await db.execute(stmt_accs)
-        all_accs = res_accs.scalars().all()
+        stmt_accs = select(Account).where(
+            Account.tenant_id == tenant_uuid,
+            Account.entity_id == entity_uuid,
+            Account.is_active.is_(True),
+        )
+        all_accs = (await db.execute(stmt_accs)).scalars().all()
         code_to_acc = {a.account_code: a for a in all_accs}
 
         processed_lines = []
-        for l in req.journal["lines"]:
+        for idx, l in enumerate(req.journal["lines"], start=1):
             d_amt = int(l.get("debitMinorUnits") or 0)
             c_amt = int(l.get("creditMinorUnits") or 0)
+            if (d_amt > 0 and c_amt > 0) or (d_amt <= 0 and c_amt <= 0):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Line {idx} must have strictly positive debit OR credit.",
+                )
             direction = "DEBIT" if d_amt > 0 else "CREDIT"
             amt = d_amt if d_amt > 0 else c_amt
 
             acc_code = l.get("accountCode") or ""
             target_acc = code_to_acc.get(acc_code)
-            if target_acc:
-                acc_uuid = str(target_acc.id)
-            elif all_accs:
-                acc_uuid = str(all_accs[0].id)
-            else:
-                acc_uuid = str(uuid.uuid4())
+            if not target_acc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unknown or inactive account code '{acc_code}' for this entity.",
+                )
 
             processed_lines.append(
                 {
-                    "account_id": acc_uuid,
+                    "account_id": str(target_acc.id),
                     "description": l.get("description") or narration,
                     "direction": direction,
                     "amount_fils": amt,
-                    "vat_rate": None,
-                    "vat_amount_fils": 0,
-                    "trn": None,
-                    "emirate": "DUBAI",
+                    "vat_rate": l.get("vatRate"),
+                    "vat_amount_fils": int(l.get("vatAmountFils") or 0),
+                    "trn": l.get("trn"),
+                    "emirate": l.get("emirate") or "DUBAI",
                 }
             )
     else:
@@ -330,16 +317,50 @@ async def post_journal(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail={"code": e.code, "message": e.message}
         )
-    except Exception as e:
+    except Exception:
+        logger.exception("Journal posting failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"code": "POSTING_FAILED", "message": str(e)},
+            detail={"code": "POSTING_FAILED", "message": "Journal posting failed."},
         )
+
+
+@router.post("/ledger/journals/{journal_id}/reverse")
+async def reverse_journal(
+    journal_id: str,
+    reason: str = Query("Reversal"),
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_POST)),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    repo = LedgerRepository(db)
+    try:
+        res = await repo.reverse_journal_entry(
+            tenant_id=uuid.UUID(claims["tenant_id"]),
+            journal_id=uuid.UUID(journal_id),
+            user_id=uuid.UUID(claims["sub"]),
+            reason=reason,
+        )
+        return {"success": True, **res}
+    except PeriodLockedException as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": e.message})
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/ledger/journals/verify-chain")
+async def verify_journal_hash_chain(
+    claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    repo = LedgerRepository(db)
+    return await repo.verify_hash_chain(uuid.UUID(claims["tenant_id"]))
 
 
 @router.get("/tax/vat201")
 async def get_vat_201_return(
     entity_id: str | None = Query(None),
+    period_start: str | None = Query(None),
+    period_end: str | None = Query(None),
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -348,11 +369,63 @@ async def get_vat_201_return(
 
     if not entity_id:
         stmt = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
-        res = await db.execute(stmt)
-        ent = res.scalar_one_or_none()
-        entity_uuid = ent or uuid.UUID("00000000-0000-0000-0000-000000000001")
+        ent = (await db.execute(stmt)).scalar_one_or_none()
+        if not ent:
+            raise HTTPException(status_code=404, detail="No legal entity configured.")
+        entity_uuid = ent
     else:
         entity_uuid = uuid.UUID(entity_id)
 
-    vat_data = await repo.generate_vat201(tenant_uuid, entity_uuid)
-    return vat_data
+    ps = date.fromisoformat(period_start) if period_start else None
+    pe = date.fromisoformat(period_end) if period_end else None
+    return await repo.generate_vat201(tenant_uuid, entity_uuid, period_start=ps, period_end=pe)
+
+
+@router.post("/tax/vat201/snapshot")
+async def create_vat201_snapshot(
+    entity_id: str | None = Query(None),
+    period_start: str = Query(...),
+    period_end: str = Query(...),
+    tax_year: int = Query(2026),
+    tax_quarter: int = Query(1),
+    claims: dict[str, Any] = Depends(require_permission(Permission.VAT_FILE)),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    repo = LedgerRepository(db)
+    tenant_uuid = uuid.UUID(claims["tenant_id"])
+    if not entity_id:
+        ent = (
+            await db.execute(select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1))
+        ).scalar_one_or_none()
+        if not ent:
+            raise HTTPException(status_code=404, detail="No legal entity configured.")
+        entity_uuid = ent
+    else:
+        entity_uuid = uuid.UUID(entity_id)
+    return await repo.save_vat201_snapshot(
+        tenant_uuid,
+        entity_uuid,
+        date.fromisoformat(period_start),
+        date.fromisoformat(period_end),
+        tax_year,
+        tax_quarter,
+    )
+
+
+@router.post("/tax/vat201/{return_id}/finalise")
+async def finalise_vat201_snapshot(
+    return_id: str,
+    claims: dict[str, Any] = Depends(require_permission(Permission.VAT_FILE)),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    repo = LedgerRepository(db)
+    try:
+        return await repo.finalise_vat201_snapshot(
+            uuid.UUID(claims["tenant_id"]),
+            uuid.UUID(return_id),
+            uuid.UUID(claims["sub"]),
+        )
+    except PeriodLockedException as e:
+        raise HTTPException(status_code=409, detail=e.message)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))

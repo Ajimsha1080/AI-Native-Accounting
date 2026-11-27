@@ -6,9 +6,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import desc, select, update
+from sqlalchemy import desc, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.deterministic_checks import is_valid_uae_trn
 from app.ai.memory import AgentMemoryEngine
 from app.api.deps import get_tenant_db
 from app.core.rbac import (
@@ -18,8 +19,10 @@ from app.core.rbac import (
     require_permission,
 )
 from app.domain.payroll.wps import generate_wps_sif_file
+from app.domain.taxation.vat_calc import compute_document_lines_and_totals
 from app.models.auth import LegalEntity
 from app.models.ledger import (
+    Account,
     AccountingPeriod,
     AiProposal,
     AuditLog,
@@ -29,6 +32,7 @@ from app.models.ledger import (
     Vendor,
     VendorBill,
 )
+from app.repositories.ledger_repository import LedgerRepository
 from app.schemas.operations import (
     AiProposalActionRequest,
     CloseActionRequest,
@@ -50,6 +54,121 @@ _close_step_overrides: dict[tuple[uuid.UUID, int], str] = {}
 _sandbox_mode: bool = False
 
 
+# -----------------------------------------------------------------------------
+# Phase 2 Helpers: Entity, Account & GL Posting for Invoices / Bills
+# -----------------------------------------------------------------------------
+_INVOICE_TRANSITIONS: dict[str, set[str]] = {
+    "DRAFT": {"SUBMIT", "VOID"},
+    "SUBMITTED": {"APPROVE", "REJECT", "VOID"},
+    "APPROVED": {"POST", "VOID"},
+    "POSTED": {"PAY", "VOID"},
+}
+
+
+async def _resolve_entity_uuid(
+    db: AsyncSession, tenant_uuid: uuid.UUID, entity_id: str | None
+) -> uuid.UUID:
+    if entity_id:
+        eid = uuid.UUID(entity_id)
+        found = (
+            await db.execute(
+                select(LegalEntity.id).where(
+                    LegalEntity.id == eid, LegalEntity.tenant_id == tenant_uuid
+                )
+            )
+        ).scalar_one_or_none()
+        if not found:
+            raise HTTPException(status_code=404, detail="Legal entity not found for tenant.")
+        return found
+    found = (
+        await db.execute(
+            select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
+        )
+    ).scalar_one_or_none()
+    if not found:
+        raise HTTPException(status_code=422, detail="No legal entity configured for tenant.")
+    return found
+
+
+async def _get_account_id_by_code(
+    db: AsyncSession, tenant_uuid: uuid.UUID, entity_uuid: uuid.UUID, code: str
+) -> uuid.UUID:
+    acc_id = (
+        await db.execute(
+            select(Account.id).where(
+                Account.tenant_id == tenant_uuid,
+                Account.entity_id == entity_uuid,
+                Account.account_code == code,
+                Account.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not acc_id:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Required active GL account '{code}' not found for legal entity.",
+        )
+    return acc_id
+
+
+def _record_doc_audit(
+    db: AsyncSession,
+    tenant_uuid: uuid.UUID,
+    entity_uuid: uuid.UUID,
+    actor_id: str,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    payload: dict[str, Any],
+) -> None:
+    db.add(
+        AuditLog(
+            id=uuid.uuid4(),
+            tenant_id=tenant_uuid,
+            entity_id=entity_uuid,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            actor_id=uuid.UUID(str(actor_id)),
+            payload=payload,
+            previous_hash="0" * 64,
+            current_hash="0" * 64,
+        )
+    )
+
+
+async def _fetch_doc_lines(
+    db: AsyncSession, table_name: str, fk_col: str, doc_id: uuid.UUID
+) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(
+            text(
+                f"SELECT id, line_number, description_en, description_ar, quantity_milli, "
+                f"unit_price_fils, net_amount_fils, vat_treatment, vat_amount_fils, total_fils, emirate, account_code "
+                f"FROM {table_name} WHERE {fk_col} = :did ORDER BY line_number"
+            ),
+            {"did": str(doc_id)},
+        )
+    ).fetchall()
+    return [
+        {
+            "lineId": str(r[0]),
+            "lineNumber": r[1],
+            "descriptionEn": r[2],
+            "descriptionAr": r[3] or "",
+            "quantityMilli": r[4],
+            "unitPriceMinorUnits": str(r[5]),
+            "subtotalMinorUnits": str(r[6]),
+            "vatTreatment": r[7],
+            "vatMinorUnits": str(r[8]),
+            "totalMinorUnits": str(r[9]),
+            "emirate": r[10],
+            "accountCode": r[11],
+        }
+        for r in rows
+    ]
+
+
 # 1. Invoicing (Sales)
 @router.get("/invoicing")
 async def list_invoices(
@@ -63,92 +182,71 @@ async def list_invoices(
 
     if type != "VENDOR_BILL":
         stmt_inv = (
-            select(Invoice)
+            select(Invoice, Customer)
+            .outerjoin(Customer, Invoice.customer_id == Customer.id)
             .where(Invoice.tenant_id == tenant_uuid)
             .order_by(desc(Invoice.issue_date))
         )
-        res_inv = await db.execute(stmt_inv)
-        invoices = res_inv.scalars().all()
-        for i in invoices:
+        if entity_id:
+            stmt_inv = stmt_inv.where(Invoice.entity_id == uuid.UUID(entity_id))
+        for inv, cust in (await db.execute(stmt_inv)).all():
+            lines = await _fetch_doc_lines(db, "invoice_lines", "invoice_id", inv.id)
             docs.append(
                 {
-                    "id": str(i.id),
-                    "type": "SALES_INVOICE",
-                    "documentNumber": i.invoice_number,
-                    "invoiceNumber": i.invoice_number,
-                    "issueDate": i.issue_date.isoformat(),
-                    "dueDate": i.due_date.isoformat(),
-                    "partyNameEn": i.customer_name,
-                    "partyNameAr": "العميل القياسي",
-                    "partyTrn": "100123456700003",
-                    "status": "APPROVED" if i.status in ["ISSUED", "POSTED"] else i.status,
-                    "subtotalMinorUnits": str(i.subtotal_fils),
-                    "vatMinorUnits": str(i.vat_total_fils),
-                    "totalMinorUnits": str(i.total_fils),
-                    "currency": i.currency,
-                    "approvalLevel": "LEVEL_1",
-                    "peppolStatus": i.einvoice_status,
-                    "threeWayMatchStatus": "MATCHED",
-                    "lines": [
-                        {
-                            "lineId": f"{i.id}-1",
-                            "descriptionEn": "Professional Accounting & Tax Filing Services",
-                            "descriptionAr": "خدمات المحاسبة المهنية وتقديم الإقرارات الضريبية",
-                            "quantity": 1,
-                            "unitPriceMinorUnits": str(i.subtotal_fils),
-                            "vatRatePercent": 5,
-                            "subtotalMinorUnits": str(i.subtotal_fils),
-                            "vatMinorUnits": str(i.vat_total_fils),
-                        }
-                    ],
-                    "customerName": i.customer_name,
-                    "subtotalFils": i.subtotal_fils,
-                    "vatTotalFils": i.vat_total_fils,
-                    "totalFils": i.total_fils,
-                    "einvoiceStatus": i.einvoice_status,
+                    "id": str(inv.id),
+                    "type": inv.document_type,
+                    "documentNumber": inv.invoice_number,
+                    "invoiceNumber": inv.invoice_number,
+                    "issueDate": inv.issue_date.isoformat(),
+                    "dueDate": inv.due_date.isoformat(),
+                    "partyNameEn": cust.name_en if cust else "",
+                    "partyNameAr": (cust.name_ar or cust.name_en) if cust else "",
+                    "partyTrn": (cust.trn or "") if cust else "",
+                    "status": inv.status,
+                    "subtotalMinorUnits": str(inv.subtotal_fils),
+                    "vatMinorUnits": str(inv.vat_total_fils),
+                    "totalMinorUnits": str(inv.total_fils),
+                    "currency": inv.currency,
+                    "peppolStatus": inv.einvoice_status,
+                    "lines": lines,
+                    "customerName": cust.name_en if cust else "",
+                    "subtotalFils": inv.subtotal_fils,
+                    "vatTotalFils": inv.vat_total_fils,
+                    "totalFils": inv.total_fils,
+                    "einvoiceStatus": inv.einvoice_status,
                 }
             )
 
     if type != "SALES_INVOICE":
         stmt_bill = (
-            select(VendorBill)
+            select(VendorBill, Vendor)
+            .outerjoin(Vendor, VendorBill.vendor_id == Vendor.id)
             .where(VendorBill.tenant_id == tenant_uuid)
             .order_by(desc(VendorBill.bill_date))
         )
-        res_bill = await db.execute(stmt_bill)
-        bills = res_bill.scalars().all()
-        for b in bills:
+        if entity_id:
+            stmt_bill = stmt_bill.where(VendorBill.entity_id == uuid.UUID(entity_id))
+        for b, vend in (await db.execute(stmt_bill)).all():
+            lines = await _fetch_doc_lines(db, "bill_lines", "bill_id", b.id)
             docs.append(
                 {
                     "id": str(b.id),
-                    "type": "VENDOR_BILL",
+                    "type": "VENDOR_BILL" if b.document_type == "BILL" else b.document_type,
                     "documentNumber": b.bill_number,
                     "billNumber": b.bill_number,
                     "issueDate": b.bill_date.isoformat(),
                     "dueDate": b.due_date.isoformat(),
-                    "partyNameEn": b.vendor_name,
-                    "partyNameAr": "المورد القياسي",
-                    "partyTrn": "100987654300003",
+                    "partyNameEn": vend.name_en if vend else "",
+                    "partyNameAr": (vend.name_ar or vend.name_en) if vend else "",
+                    "partyTrn": (vend.trn or "") if vend else "",
                     "status": b.status,
                     "subtotalMinorUnits": str(b.subtotal_fils),
                     "vatMinorUnits": str(b.vat_total_fils),
                     "totalMinorUnits": str(b.total_fils),
                     "currency": b.currency,
-                    "approvalLevel": b.approval_tier,
                     "threeWayMatchStatus": b.match_status,
-                    "lines": [
-                        {
-                            "lineId": f"{b.id}-1",
-                            "descriptionEn": "Corporate Cloud & IT Infrastructure",
-                            "descriptionAr": "خدمات البنية التحتية السحابية وتكنولوجيا المعلومات",
-                            "quantity": 1,
-                            "unitPriceMinorUnits": str(b.subtotal_fils),
-                            "vatRatePercent": 5,
-                            "subtotalMinorUnits": str(b.subtotal_fils),
-                            "vatMinorUnits": str(b.vat_total_fils),
-                        }
-                    ],
-                    "vendorName": b.vendor_name,
+                    "lines": lines,
+                    "vendorName": vend.name_en if vend else "",
                     "subtotalFils": b.subtotal_fils,
                     "vatTotalFils": b.vat_total_fils,
                     "totalFils": b.total_fils,
@@ -166,115 +264,247 @@ async def create_invoice(
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
-    if req.action == "APPROVAL" and req.invoiceId:
-        if not has_permission(claims.get("role"), Permission.INVOICE_APPROVE):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Permission 'INVOICE_APPROVE' required.",
-            )
-        creator_id = (
+    # Handle workflow actions: SUBMIT, APPROVAL/APPROVE/REJECT, POST, PAY, VOID
+    if req.action and req.invoiceId:
+        inv_uuid = uuid.UUID(req.invoiceId)
+        inv = (
             await db.execute(
-                select(AuditLog.actor_id)
-                .where(
-                    AuditLog.tenant_id == tenant_uuid,
-                    AuditLog.resource_id == req.invoiceId,
-                    AuditLog.action.in_(["INVOICE_CREATED", "BILL_CREATED"]),
-                )
-                .limit(1)
+                select(Invoice).where(Invoice.id == inv_uuid, Invoice.tenant_id == tenant_uuid)
             )
         ).scalar_one_or_none()
-        enforce_segregation_of_duties(creator_id, claims.get("sub"), "invoice")
-        new_status = "APPROVED" if req.decision == "APPROVE" else "REJECTED"
-        inv_uuid = uuid.UUID(req.invoiceId)
-        res1 = await db.execute(
-            update(Invoice)
-            .where(Invoice.id == inv_uuid, Invoice.tenant_id == tenant_uuid)
-            .values(status=new_status)
+        if not inv:
+            raise HTTPException(status_code=404, detail="Invoice not found or not owned by tenant.")
+
+        act = "APPROVE" if (req.action == "APPROVAL" and req.decision == "APPROVE") else (
+            "REJECT" if (req.action == "APPROVAL" and req.decision != "APPROVE") else req.action.upper()
         )
-        res2 = await db.execute(
-            update(VendorBill)
-            .where(VendorBill.id == inv_uuid, VendorBill.tenant_id == tenant_uuid)
-            .values(status=new_status)
+        old_status = inv.status
+
+        if act in ("APPROVE", "REJECT"):
+            if not has_permission(claims.get("role"), Permission.INVOICE_APPROVE):
+                raise HTTPException(status_code=403, detail="Permission 'INVOICE_APPROVE' required.")
+            enforce_segregation_of_duties(inv.created_by, claims.get("sub"), "invoice")
+            new_status = "APPROVED" if act == "APPROVE" else "REJECTED"
+        elif act == "SUBMIT":
+            if old_status != "DRAFT":
+                raise HTTPException(status_code=409, detail=f"Cannot submit invoice from status {old_status}.")
+            new_status = "SUBMITTED"
+        elif act == "POST":
+            if old_status != "APPROVED":
+                raise HTTPException(status_code=409, detail="Invoice must be APPROVED before posting.")
+            lines = await _fetch_doc_lines(db, "invoice_lines", "invoice_id", inv.id)
+            cust = (
+                await db.execute(select(Customer).where(Customer.id == inv.customer_id))
+            ).scalar_one_or_none()
+            ar_acc = await _get_account_id_by_code(db, tenant_uuid, inv.entity_id, "1200")
+            vat_out_acc = await _get_account_id_by_code(db, tenant_uuid, inv.entity_id, "2100")
+
+            is_credit_note = inv.document_type == "CREDIT_NOTE"
+            gl_lines: list[dict[str, Any]] = []
+            if inv.total_fils > 0:
+                gl_lines.append(
+                    {
+                        "account_id": str(ar_acc),
+                        "description": f"{inv.document_type} {inv.invoice_number}",
+                        "direction": "CREDIT" if is_credit_note else "DEBIT",
+                        "amount_fils": int(inv.total_fils),
+                    }
+                )
+            for l in lines:
+                rev_acc = await _get_account_id_by_code(
+                    db, tenant_uuid, inv.entity_id, l.get("accountCode") or "4000"
+                )
+                net_f = int(l["subtotalMinorUnits"])
+                vat_f = int(l["vatMinorUnits"])
+                if net_f > 0:
+                    gl_lines.append(
+                        {
+                            "account_id": str(rev_acc),
+                            "description": l["descriptionEn"],
+                            "direction": "DEBIT" if is_credit_note else "CREDIT",
+                            "amount_fils": net_f,
+                            "vat_rate": l["vatTreatment"],
+                            "vat_amount_fils": vat_f,
+                            "trn": cust.trn if cust else None,
+                            "emirate": l["emirate"],
+                            "is_adjustment": is_credit_note,
+                        }
+                    )
+                if vat_f > 0:
+                    gl_lines.append(
+                        {
+                            "account_id": str(vat_out_acc),
+                            "description": f"Output VAT - {l['descriptionEn']}",
+                            "direction": "DEBIT" if is_credit_note else "CREDIT",
+                            "amount_fils": vat_f,
+                            "is_adjustment": is_credit_note,
+                        }
+                    )
+
+            repo = LedgerRepository(db)
+            gl_res = await repo.post_journal_entry(
+                tenant_id=tenant_uuid,
+                entity_id=inv.entity_id,
+                period_id=None,
+                entry_number=None,
+                entry_date=inv.issue_date,
+                narration=f"Post {inv.document_type} {inv.invoice_number}",
+                lines=gl_lines,
+                user_id=uuid.UUID(str(claims["sub"])),
+                series="INV" if not is_credit_note else "CN",
+            )
+            inv.journal_entry_id = uuid.UUID(gl_res["id"])
+            new_status = "POSTED"
+        elif act == "PAY":
+            if old_status != "POSTED":
+                raise HTTPException(status_code=409, detail="Only POSTED invoices can be marked PAID.")
+            new_status = "PAID"
+        elif act == "VOID":
+            if old_status == "PAID":
+                raise HTTPException(status_code=409, detail="Cannot void a PAID invoice.")
+            new_status = "VOID"
+        else:
+            raise HTTPException(status_code=422, detail=f"Unsupported invoice action: {req.action}")
+
+        inv.status = new_status
+        _record_doc_audit(
+            db,
+            tenant_uuid,
+            inv.entity_id,
+            claims["sub"],
+            f"INVOICE_{new_status}",
+            "INVOICE",
+            str(inv.id),
+            {"from_status": old_status, "to_status": new_status},
         )
         await db.flush()
-        res1_count = getattr(res1, "rowcount", 0) or 0
-        res2_count = getattr(res2, "rowcount", 0) or 0
-        if res1_count == 0 and res2_count == 0:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Invoice or bill not found or not owned by tenant."
-            )
-        return {"success": True, "invoiceId": req.invoiceId, "status": new_status}
+        return {
+            "success": True,
+            "invoiceId": str(inv.id),
+            "status": new_status,
+            "journalEntryId": str(inv.journal_entry_id) if inv.journal_entry_id else None,
+        }
 
-    stmt_ent = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
-    res_ent = await db.execute(stmt_ent)
-    entity_uuid = res_ent.scalar_one_or_none() or uuid.UUID("00000000-0000-0000-0000-000000000001")
+    # Create new multi-line invoice/credit note/debit note
+    entity_uuid = await _resolve_entity_uuid(db, tenant_uuid, req.entityId)
+    if not req.customerId:
+        raise HTTPException(status_code=422, detail="customerId is required.")
+    cust_uuid = uuid.UUID(req.customerId)
+    cust = (
+        await db.execute(
+            select(Customer).where(
+                Customer.id == cust_uuid,
+                Customer.tenant_id == tenant_uuid,
+                Customer.entity_id == entity_uuid,
+                Customer.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not cust:
+        raise HTTPException(status_code=404, detail="Customer not found or not owned by entity.")
+    if cust.trn and not is_valid_uae_trn(cust.trn):
+        raise HTTPException(status_code=422, detail="Customer TRN failed UAE 15-digit validation.")
+
+    if req.documentType not in ("INVOICE", "CREDIT_NOTE", "DEBIT_NOTE"):
+        raise HTTPException(status_code=422, detail="documentType must be INVOICE, CREDIT_NOTE, or DEBIT_NOTE.")
+
+    try:
+        computed_lines, sub_fils, vat_fils, _, tot_fils = compute_document_lines_and_totals(
+            [
+                {
+                    "description_en": l.descriptionEn,
+                    "description_ar": l.descriptionAr,
+                    "quantity_milli": l.quantityMilli,
+                    "unit_price_fils": l.unitPriceFils,
+                    "vat_treatment": l.vatTreatment,
+                    "emirate": l.emirate,
+                    "account_code": l.accountCode or "4000",
+                }
+                for l in req.lines
+            ]
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    if (
+        (req.subtotalFils is not None and req.subtotalFils != sub_fils)
+        or (req.vatTotalFils is not None and req.vatTotalFils != vat_fils)
+        or (req.totalFils is not None and req.totalFils != tot_fils)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Client totals do not match server-calculated half-even VAT totals.",
+        )
 
     try:
         issue_d = date.fromisoformat(req.issueDate) if req.issueDate else datetime.now(UTC).date()
         due_d = date.fromisoformat(req.dueDate) if req.dueDate else issue_d
     except (ValueError, TypeError):
-        issue_d = datetime.now(UTC).date()
-        due_d = issue_d
+        raise HTTPException(status_code=422, detail="Invalid issueDate or dueDate.")
 
     inv_num = req.invoiceNumber or f"INV-{uuid.uuid4().hex[:8].upper()}"
-
-    # Ensure customer exists
-    stmt_cust = (
-        select(Customer.id)
-        .where(Customer.tenant_id == tenant_uuid, Customer.entity_id == entity_uuid)
-        .limit(1)
-    )
-    res_cust = await db.execute(stmt_cust)
-    cust_id = res_cust.scalar_one_or_none()
-    if not cust_id:
-        new_cust = Customer(
-            tenant_id=tenant_uuid,
-            entity_id=entity_uuid,
-            customer_number="CUST-001",
-            name_en=req.customerName or "Standard Customer",
-            name_ar="العميل القياسي",
-            currency=req.currency,
-            credit_limit_base=10000000,
-            is_active=True,
-        )
-        db.add(new_cust)
-        await db.flush()
-        cust_id = new_cust.id
-
     inv = Invoice(
         tenant_id=tenant_uuid,
         entity_id=entity_uuid,
-        customer_id=cust_id,
+        customer_id=cust.id,
         invoice_number=inv_num,
         issue_date=issue_d,
         due_date=due_d,
         currency=req.currency,
-        subtotal_txn=req.subtotalFils,
-        vat_total_txn=req.vatTotalFils,
-        total_txn=req.totalFils,
-        subtotal_fils=req.subtotalFils,
-        vat_total_fils=req.vatTotalFils,
-        total_fils=req.totalFils,
-        status="ISSUED",
-        einvoice_status="CLEARED",
+        subtotal_txn=sub_fils,
+        vat_total_txn=vat_fils,
+        total_txn=tot_fils,
+        subtotal_fils=sub_fils,
+        vat_total_fils=vat_fils,
+        total_fils=tot_fils,
+        status="DRAFT",
+        einvoice_status="NOT_SUBMITTED",
+        document_type=req.documentType,
+        related_document_id=uuid.UUID(req.relatedDocumentId) if req.relatedDocumentId else None,
+        created_by=uuid.UUID(str(claims["sub"])),
     )
     db.add(inv)
     await db.flush()
-    await db.refresh(inv)
-    db.add(
-        AuditLog(
-            id=uuid.uuid4(),
-            tenant_id=tenant_uuid,
-            entity_id=entity_uuid,
-            action="INVOICE_CREATED",
-            resource_type="INVOICE",
-            resource_id=str(inv.id),
-            actor_id=uuid.UUID(str(claims["sub"])),
-            payload={"invoice_number": inv.invoice_number, "total_fils": inv.total_fils},
-            previous_hash="0" * 64,
-            current_hash="0" * 64,
+
+    for line in computed_lines:
+        await db.execute(
+            text(
+                """
+                INSERT INTO invoice_lines (
+                    tenant_id, invoice_id, line_number, description_en, description_ar,
+                    quantity_milli, unit_price_fils, net_amount_fils, vat_treatment,
+                    vat_amount_fils, total_fils, emirate, account_code
+                ) VALUES (
+                    :tid, :iid, :ln, :de, :da, :qm, :up, :net, :vt, :vat, :tot, :em, :ac
+                )
+                """
+            ),
+            {
+                "tid": str(tenant_uuid),
+                "iid": str(inv.id),
+                "ln": line["line_number"],
+                "de": line["description_en"],
+                "da": line["description_ar"],
+                "qm": line["quantity_milli"],
+                "up": line["unit_price_fils"],
+                "net": line["net_amount_fils"],
+                "vt": line["vat_treatment"],
+                "vat": line["vat_amount_fils"],
+                "tot": line["total_fils"],
+                "em": line["emirate"],
+                "ac": line["account_code"],
+            },
         )
+
+    _record_doc_audit(
+        db,
+        tenant_uuid,
+        entity_uuid,
+        claims["sub"],
+        "INVOICE_CREATED",
+        "INVOICE",
+        str(inv.id),
+        {"invoice_number": inv.invoice_number, "total_fils": inv.total_fils},
     )
     await db.flush()
 
@@ -282,30 +512,38 @@ async def create_invoice(
         "success": True,
         "invoiceId": str(inv.id),
         "invoiceNumber": inv.invoice_number,
+        "subtotalFils": inv.subtotal_fils,
+        "vatTotalFils": inv.vat_total_fils,
         "totalFils": inv.total_fils,
         "status": inv.status,
+        "einvoiceStatus": inv.einvoice_status,
     }
 
 
 # 2. Vendors & Bills
 @router.get("/vendors/bills")
 async def list_vendor_bills(
+    entity_id: str | None = Query(None),
     claims: dict[str, Any] = Depends(require_permission(Permission.LEDGER_READ)),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
     stmt = (
-        select(VendorBill)
+        select(VendorBill, Vendor)
+        .outerjoin(Vendor, VendorBill.vendor_id == Vendor.id)
         .where(VendorBill.tenant_id == tenant_uuid)
         .order_by(desc(VendorBill.bill_date))
     )
-    res = await db.execute(stmt)
-    bills = res.scalars().all()
+    if entity_id:
+        stmt = stmt.where(VendorBill.entity_id == uuid.UUID(entity_id))
+    rows = (await db.execute(stmt)).all()
     return {
         "bills": [
             {
                 "id": str(b.id),
-                "vendorName": b.vendor_name,
+                "documentType": b.document_type,
+                "vendorName": vend.name_en if vend else "",
+                "vendorTrn": (vend.trn or "") if vend else "",
                 "billNumber": b.bill_number,
                 "billDate": b.bill_date.isoformat(),
                 "dueDate": b.due_date.isoformat(),
@@ -314,9 +552,9 @@ async def list_vendor_bills(
                 "vatTotalFils": b.vat_total_fils,
                 "totalFils": b.total_fils,
                 "status": b.status,
-                "approvalTier": b.approval_tier,
+                "lines": await _fetch_doc_lines(db, "bill_lines", "bill_id", b.id),
             }
-            for b in bills
+            for b, vend in rows
         ]
     }
 
@@ -329,105 +567,270 @@ async def create_vendor_bill(
 ):
     tenant_uuid = uuid.UUID(claims["tenant_id"])
 
-    if req.action in ["APPROVE", "REJECT"] and req.billId:
-        if not has_permission(claims.get("role"), Permission.BILL_APPROVE):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Permission 'BILL_APPROVE' required.",
-            )
-        creator_id = (
+    if req.action and req.billId:
+        b_uuid = uuid.UUID(req.billId)
+        bill = (
             await db.execute(
-                select(AuditLog.actor_id)
-                .where(
-                    AuditLog.tenant_id == tenant_uuid,
-                    AuditLog.resource_id == req.billId,
-                    AuditLog.action == "BILL_CREATED",
+                select(VendorBill).where(
+                    VendorBill.id == b_uuid, VendorBill.tenant_id == tenant_uuid
                 )
-                .limit(1)
             )
         ).scalar_one_or_none()
-        enforce_segregation_of_duties(creator_id, claims.get("sub"), "vendor bill")
-        new_status = "APPROVED" if req.action == "APPROVE" else "REJECTED"
-        try:
-            b_uuid = uuid.UUID(req.billId)
-            await db.execute(
-                update(VendorBill)
-                .where(VendorBill.id == b_uuid, VendorBill.tenant_id == tenant_uuid)
-                .values(status=new_status)
-            )
-            await db.flush()
-        except Exception as err:
-            logger.debug("Non-critical status sync bypass for bill %s: %s", req.billId, err)
-        return {"success": True, "billId": req.billId, "status": new_status}
+        if not bill:
+            raise HTTPException(status_code=404, detail="Vendor bill not found or not owned by tenant.")
 
-    stmt_ent = select(LegalEntity.id).where(LegalEntity.tenant_id == tenant_uuid).limit(1)
-    res_ent = await db.execute(stmt_ent)
-    entity_uuid = res_ent.scalar_one_or_none() or uuid.UUID("00000000-0000-0000-0000-000000000001")
+        act = req.action.upper()
+        old_status = bill.status
+        if act in ("APPROVE", "REJECT"):
+            if not has_permission(claims.get("role"), Permission.BILL_APPROVE):
+                raise HTTPException(status_code=403, detail="Permission 'BILL_APPROVE' required.")
+            enforce_segregation_of_duties(bill.created_by, claims.get("sub"), "vendor bill")
+            new_status = "APPROVED" if act == "APPROVE" else "REJECTED"
+        elif act == "SUBMIT":
+            if old_status != "DRAFT":
+                raise HTTPException(status_code=409, detail=f"Cannot submit bill from status {old_status}.")
+            new_status = "SUBMITTED"
+        elif act == "POST":
+            if old_status != "APPROVED":
+                raise HTTPException(status_code=409, detail="Bill must be APPROVED before posting.")
+            lines = await _fetch_doc_lines(db, "bill_lines", "bill_id", bill.id)
+            vend = (
+                await db.execute(select(Vendor).where(Vendor.id == bill.vendor_id))
+            ).scalar_one_or_none()
+            ap_acc = await _get_account_id_by_code(db, tenant_uuid, bill.entity_id, "2000")
+            vat_in_acc = await _get_account_id_by_code(db, tenant_uuid, bill.entity_id, "2101")
+            vat_out_acc = await _get_account_id_by_code(db, tenant_uuid, bill.entity_id, "2100")
+
+            is_debit_note = bill.document_type == "DEBIT_NOTE"
+            gl_lines: list[dict[str, Any]] = []
+            if bill.total_fils > 0:
+                gl_lines.append(
+                    {
+                        "account_id": str(ap_acc),
+                        "description": f"{bill.document_type} {bill.bill_number}",
+                        "direction": "DEBIT" if is_debit_note else "CREDIT",
+                        "amount_fils": int(bill.total_fils),
+                    }
+                )
+            for l in lines:
+                exp_acc = await _get_account_id_by_code(
+                    db, tenant_uuid, bill.entity_id, l.get("accountCode") or "5000"
+                )
+                net_f = int(l["subtotalMinorUnits"])
+                vat_f = int(l["vatMinorUnits"])
+                vt = l["vatTreatment"]
+                if net_f > 0:
+                    gl_lines.append(
+                        {
+                            "account_id": str(exp_acc),
+                            "description": l["descriptionEn"],
+                            "direction": "CREDIT" if is_debit_note else "DEBIT",
+                            "amount_fils": net_f,
+                            "vat_rate": vt,
+                            "vat_amount_fils": vat_f,
+                            "trn": vend.trn if vend else None,
+                            "emirate": l["emirate"],
+                            "is_adjustment": is_debit_note,
+                        }
+                    )
+                if vat_f > 0 and vt == "RCM":
+                    # Reverse Charge self-assessment: Dr Input VAT RCM / Cr Output VAT RCM
+                    gl_lines.append(
+                        {
+                            "account_id": str(vat_in_acc),
+                            "description": f"RCM Input VAT - {l['descriptionEn']}",
+                            "direction": "CREDIT" if is_debit_note else "DEBIT",
+                            "amount_fils": vat_f,
+                            "vat_rate": "RCM",
+                            "vat_amount_fils": vat_f,
+                            "emirate": l["emirate"],
+                        }
+                    )
+                    gl_lines.append(
+                        {
+                            "account_id": str(vat_out_acc),
+                            "description": f"RCM Output VAT - {l['descriptionEn']}",
+                            "direction": "DEBIT" if is_debit_note else "CREDIT",
+                            "amount_fils": vat_f,
+                            "vat_rate": "RCM",
+                            "vat_amount_fils": vat_f,
+                            "emirate": l["emirate"],
+                        }
+                    )
+                elif vat_f > 0:
+                    gl_lines.append(
+                        {
+                            "account_id": str(vat_in_acc),
+                            "description": f"Input VAT - {l['descriptionEn']}",
+                            "direction": "CREDIT" if is_debit_note else "DEBIT",
+                            "amount_fils": vat_f,
+                            "is_adjustment": is_debit_note,
+                        }
+                    )
+
+            repo = LedgerRepository(db)
+            gl_res = await repo.post_journal_entry(
+                tenant_id=tenant_uuid,
+                entity_id=bill.entity_id,
+                period_id=None,
+                entry_number=None,
+                entry_date=bill.bill_date,
+                narration=f"Post {bill.document_type} {bill.bill_number}",
+                lines=gl_lines,
+                user_id=uuid.UUID(str(claims["sub"])),
+                series="BILL" if not is_debit_note else "DN",
+            )
+            bill.journal_entry_id = uuid.UUID(gl_res["id"])
+            new_status = "POSTED"
+        elif act == "PAY":
+            if old_status != "POSTED":
+                raise HTTPException(status_code=409, detail="Only POSTED bills can be marked PAID.")
+            new_status = "PAID"
+        elif act == "VOID":
+            if old_status == "PAID":
+                raise HTTPException(status_code=409, detail="Cannot void a PAID bill.")
+            new_status = "VOID"
+        else:
+            raise HTTPException(status_code=422, detail=f"Unsupported bill action: {req.action}")
+
+        bill.status = new_status
+        _record_doc_audit(
+            db,
+            tenant_uuid,
+            bill.entity_id,
+            claims["sub"],
+            f"BILL_{new_status}",
+            "VENDOR_BILL",
+            str(bill.id),
+            {"from_status": old_status, "to_status": new_status},
+        )
+        await db.flush()
+        return {
+            "success": True,
+            "billId": str(bill.id),
+            "status": new_status,
+            "journalEntryId": str(bill.journal_entry_id) if bill.journal_entry_id else None,
+        }
+
+    entity_uuid = await _resolve_entity_uuid(db, tenant_uuid, req.entityId)
+    if not req.vendorId:
+        raise HTTPException(status_code=422, detail="vendorId is required.")
+    vend_uuid = uuid.UUID(req.vendorId)
+    vend = (
+        await db.execute(
+            select(Vendor).where(
+                Vendor.id == vend_uuid,
+                Vendor.tenant_id == tenant_uuid,
+                Vendor.entity_id == entity_uuid,
+                Vendor.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not vend:
+        raise HTTPException(status_code=404, detail="Vendor not found or not owned by entity.")
+    if vend.trn and not is_valid_uae_trn(vend.trn):
+        raise HTTPException(status_code=422, detail="Vendor TRN failed UAE 15-digit validation.")
+
+    if req.documentType not in ("BILL", "CREDIT_NOTE", "DEBIT_NOTE"):
+        raise HTTPException(status_code=422, detail="documentType must be BILL, CREDIT_NOTE, or DEBIT_NOTE.")
+
+    try:
+        computed_lines, sub_fils, vat_fils, rcm_vat_fils, tot_fils = compute_document_lines_and_totals(
+            [
+                {
+                    "description_en": l.descriptionEn,
+                    "description_ar": l.descriptionAr,
+                    "quantity_milli": l.quantityMilli,
+                    "unit_price_fils": l.unitPriceFils,
+                    "vat_treatment": l.vatTreatment,
+                    "emirate": l.emirate,
+                    "account_code": l.accountCode or "5000",
+                }
+                for l in req.lines
+            ]
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    if (
+        (req.subtotalFils is not None and req.subtotalFils != sub_fils)
+        or (req.vatTotalFils is not None and req.vatTotalFils != vat_fils)
+        or (req.totalFils is not None and req.totalFils != tot_fils)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Client totals do not match server-calculated half-even VAT totals.",
+        )
 
     try:
         bill_d = date.fromisoformat(req.billDate) if req.billDate else datetime.now(UTC).date()
         due_d = date.fromisoformat(req.dueDate) if req.dueDate else bill_d
     except (ValueError, TypeError):
-        bill_d = datetime.now(UTC).date()
-        due_d = bill_d
+        raise HTTPException(status_code=422, detail="Invalid billDate or dueDate.")
 
     bill_num = req.billNumber or f"BILL-{uuid.uuid4().hex[:8].upper()}"
-
-    stmt_vend = (
-        select(Vendor.id)
-        .where(Vendor.tenant_id == tenant_uuid, Vendor.entity_id == entity_uuid)
-        .limit(1)
-    )
-    res_vend = await db.execute(stmt_vend)
-    vend_id = res_vend.scalar_one_or_none()
-    if not vend_id:
-        new_vend = Vendor(
-            tenant_id=tenant_uuid,
-            entity_id=entity_uuid,
-            vendor_number="VEND-001",
-            name_en=req.vendorName or "Standard Vendor",
-            name_ar="المورد القياسي",
-            currency=req.currency,
-            payment_terms_days=30,
-            is_active=True,
-        )
-        db.add(new_vend)
-        await db.flush()
-        vend_id = new_vend.id
-
     bill = VendorBill(
         tenant_id=tenant_uuid,
         entity_id=entity_uuid,
-        vendor_id=vend_id,
+        vendor_id=vend.id,
         bill_number=bill_num,
         vendor_invoice_number=bill_num,
         bill_date=bill_d,
         due_date=due_d,
         currency=req.currency,
-        subtotal_txn=req.subtotalFils,
-        vat_total_txn=req.vatTotalFils,
-        total_txn=req.totalFils,
-        subtotal_fils=req.subtotalFils,
-        vat_total_fils=req.vatTotalFils,
-        total_fils=req.totalFils,
-        status="PENDING",
+        subtotal_txn=sub_fils,
+        vat_total_txn=vat_fils,
+        total_txn=tot_fils,
+        subtotal_fils=sub_fils,
+        vat_total_fils=vat_fils,
+        total_fils=tot_fils,
+        status="DRAFT",
+        document_type=req.documentType,
+        related_document_id=uuid.UUID(req.relatedDocumentId) if req.relatedDocumentId else None,
+        created_by=uuid.UUID(str(claims["sub"])),
     )
     db.add(bill)
     await db.flush()
-    await db.refresh(bill)
-    db.add(
-        AuditLog(
-            id=uuid.uuid4(),
-            tenant_id=tenant_uuid,
-            entity_id=entity_uuid,
-            action="BILL_CREATED",
-            resource_type="VENDOR_BILL",
-            resource_id=str(bill.id),
-            actor_id=uuid.UUID(str(claims["sub"])),
-            payload={"bill_number": bill.bill_number, "total_fils": bill.total_fils},
-            previous_hash="0" * 64,
-            current_hash="0" * 64,
+
+    for line in computed_lines:
+        await db.execute(
+            text(
+                """
+                INSERT INTO bill_lines (
+                    tenant_id, bill_id, line_number, description_en, description_ar,
+                    quantity_milli, unit_price_fils, net_amount_fils, vat_treatment,
+                    vat_amount_fils, total_fils, emirate, account_code
+                ) VALUES (
+                    :tid, :bid, :ln, :de, :da, :qm, :up, :net, :vt, :vat, :tot, :em, :ac
+                )
+                """
+            ),
+            {
+                "tid": str(tenant_uuid),
+                "bid": str(bill.id),
+                "ln": line["line_number"],
+                "de": line["description_en"],
+                "da": line["description_ar"],
+                "qm": line["quantity_milli"],
+                "up": line["unit_price_fils"],
+                "net": line["net_amount_fils"],
+                "vt": line["vat_treatment"],
+                "vat": line["vat_amount_fils"],
+                "tot": line["total_fils"],
+                "em": line["emirate"],
+                "ac": line["account_code"],
+            },
         )
+
+    _record_doc_audit(
+        db,
+        tenant_uuid,
+        entity_uuid,
+        claims["sub"],
+        "BILL_CREATED",
+        "VENDOR_BILL",
+        str(bill.id),
+        {"bill_number": bill.bill_number, "total_fils": bill.total_fils, "rcm_vat_fils": rcm_vat_fils},
     )
     await db.flush()
 
@@ -435,6 +838,9 @@ async def create_vendor_bill(
         "success": True,
         "billId": str(bill.id),
         "billNumber": bill.bill_number,
+        "subtotalFils": bill.subtotal_fils,
+        "vatTotalFils": bill.vat_total_fils,
+        "rcmVatFils": rcm_vat_fils,
         "totalFils": bill.total_fils,
         "status": bill.status,
     }

@@ -3,31 +3,50 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class DocumentLineInput(BaseModel):
+    descriptionEn: str = Field(min_length=1)
+    descriptionAr: str | None = None
+    quantityMilli: int = Field(default=1000, gt=0)
+    unitPriceFils: int = Field(ge=0)
+    vatTreatment: str = Field(default="SR_5")
+    emirate: str = Field(default="DUBAI")
+    accountCode: str | None = None
+
+
 class CreateInvoiceRequest(BaseModel):
     action: str | None = None
     invoiceId: str | None = None
     decision: str | None = None
-    customerName: str | None = "Standard Customer"
+    entityId: str | None = None
+    customerId: str | None = None
+    documentType: str = "INVOICE"  # INVOICE, CREDIT_NOTE, DEBIT_NOTE
+    relatedDocumentId: str | None = None
     invoiceNumber: str | None = None
     issueDate: str | None = None
     dueDate: str | None = None
-    subtotalFils: int = 0
-    vatTotalFils: int = 0
-    totalFils: int = 0
+    lines: list[DocumentLineInput] = Field(default_factory=list)
+    subtotalFils: int | None = None
+    vatTotalFils: int | None = None
+    totalFils: int | None = None
     currency: str = "AED"
 
 
 class CreateVendorBillRequest(BaseModel):
     billId: str | None = None
     action: str | None = None
+    decision: str | None = None
     notes: str | None = None
-    vendorName: str | None = "Standard Vendor"
+    entityId: str | None = None
+    vendorId: str | None = None
+    documentType: str = "BILL"  # BILL, CREDIT_NOTE, DEBIT_NOTE
+    relatedDocumentId: str | None = None
     billNumber: str | None = None
     billDate: str | None = None
     dueDate: str | None = None
-    subtotalFils: int = 0
-    vatTotalFils: int = 0
-    totalFils: int = 0
+    lines: list[DocumentLineInput] = Field(default_factory=list)
+    subtotalFils: int | None = None
+    vatTotalFils: int | None = None
+    totalFils: int | None = None
     currency: str = "AED"
 
 

@@ -104,6 +104,7 @@ class JournalEntry(Base):
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     previous_entry_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     hash_chain: Mapped[str] = mapped_column("entry_hash", String(64), nullable=False)
+    reversal_of_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     lines: Mapped[list["JournalLine"]] = relationship(
         "JournalLine", back_populates="journal", cascade="all, delete-orphan"
@@ -141,6 +142,9 @@ class JournalLine(Base):
     vat_rate: Mapped[str | None] = mapped_column("vat_code", String(50), nullable=True)
     vat_rate_bps: Mapped[int] = mapped_column(Integer, default=0)
     vat_amount_fils: Mapped[int] = mapped_column("vat_amount_base", BigInteger, default=0)
+    is_adjustment: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_bad_debt_relief: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_tourist_refund: Mapped[bool] = mapped_column(Boolean, default=False)
 
     journal: Mapped["JournalEntry"] = relationship("JournalEntry", back_populates="lines")
     account: Mapped["Account"] = relationship("Account")
@@ -226,9 +230,12 @@ class Invoice(Base):
     )
     total_fils: Mapped[int] = mapped_column("total_base", BigInteger, nullable=False, default=0)
     status: Mapped[str] = mapped_column(
-        String(20), default="ISSUED"
-    )  # DRAFT, ISSUED, PAID, CANCELLED
-    einvoice_status: Mapped[str] = mapped_column(String(50), default="CLEARED")
+        String(20), default="DRAFT"
+    )  # DRAFT, SUBMITTED, APPROVED, POSTED, PAID, VOID
+    einvoice_status: Mapped[str] = mapped_column(String(50), default="NOT_SUBMITTED")
+    document_type: Mapped[str] = mapped_column(String(32), default="INVOICE")
+    related_document_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     ubl_xml_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     journal_entry_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -268,9 +275,12 @@ class VendorBill(Base):
     )
     total_fils: Mapped[int] = mapped_column("total_base", BigInteger, nullable=False, default=0)
     status: Mapped[str] = mapped_column(
-        String(20), default="PENDING"
-    )  # PENDING, APPROVED, PAID, REJECTED
+        String(20), default="DRAFT"
+    )  # DRAFT, SUBMITTED, APPROVED, POSTED, PAID, VOID, REJECTED
     match_status: Mapped[str] = mapped_column(String(50), default="UNMATCHED")
+    document_type: Mapped[str] = mapped_column(String(32), default="BILL")
+    related_document_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     journal_entry_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 

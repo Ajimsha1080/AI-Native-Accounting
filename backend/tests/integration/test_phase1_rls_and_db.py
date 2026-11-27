@@ -84,6 +84,20 @@ async def test_pooled_connection_resets_tenant_context_on_checkout():
 
 @pytest.mark.asyncio
 async def test_writes_persist_after_request_and_idempotency_key():
+    tid = "00000000-0000-0000-0000-000000000001"
+    eid = "00000000-0000-0000-0000-000000000001"
+    vend_id = str(uuid.uuid4())
+    async with AsyncSessionLocal() as s:
+        async with s.begin():
+            await set_tenant_context(s, tid)
+            await s.execute(
+                text(
+                    "INSERT INTO vendors (id, tenant_id, legal_entity_id, vendor_number, name_en, name_ar, currency, is_active) "
+                    "VALUES (:vid, :tid, :eid, :vn, 'Persist Check Vendor', 'مورد', 'AED', true)"
+                ),
+                {"vid": vend_id, "tid": tid, "eid": eid, "vn": f"V-{uuid.uuid4().hex[:6]}"},
+            )
+
     headers = await create_test_auth_headers(
         user_id="00000000-0000-0000-0000-000000000001",
         email="owner@alnoor.ae",
@@ -95,11 +109,10 @@ async def test_writes_persist_after_request_and_idempotency_key():
         res = await client.post(
             "/api/v1/vendors/bills",
             json={
-                "vendorName": "Persist Check Vendor",
+                "entityId": eid,
+                "vendorId": vend_id,
                 "billNumber": bill_num,
-                "subtotalFils": 20000,
-                "vatTotalFils": 1000,
-                "totalFils": 21000,
+                "lines": [{"descriptionEn": "Supplies", "quantityMilli": 1000, "unitPriceFils": 20000, "vatTreatment": "SR_5"}],
             },
             headers=headers,
         )

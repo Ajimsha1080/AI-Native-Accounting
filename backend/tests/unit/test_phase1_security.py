@@ -297,7 +297,21 @@ async def test_login_exact_password_rate_limit_and_csrf():
 
 @pytest.mark.asyncio
 async def test_segregation_of_duties_creator_cannot_approve_own_bill():
+    tid = "00000000-0000-0000-0000-000000000001"
+    eid = "00000000-0000-0000-0000-000000000001"
     uid = "00000000-0000-0000-0000-000000000077"
+    vend_id = str(uuid.uuid4())
+    async with AsyncSessionLocal() as s:
+        async with s.begin():
+            await s.execute(text("SELECT set_config('app.current_tenant_id', :tid, true)"), {"tid": tid})
+            await s.execute(
+                text(
+                    "INSERT INTO vendors (id, tenant_id, legal_entity_id, vendor_number, name_en, name_ar, currency, is_active) "
+                    "VALUES (:vid, :tid, :eid, :vn, 'SoD Vendor', 'مورد', 'AED', true)"
+                ),
+                {"vid": vend_id, "tid": tid, "eid": eid, "vn": f"V-{uuid.uuid4().hex[:6]}"},
+            )
+
     headers = await create_test_auth_headers(
         user_id=uid,
         email="owner-sod@alnoor.ae",
@@ -308,11 +322,10 @@ async def test_segregation_of_duties_creator_cannot_approve_own_bill():
         res_create = await client.post(
             "/api/v1/vendors/bills",
             json={
-                "vendorName": "SoD Vendor",
+                "entityId": eid,
+                "vendorId": vend_id,
                 "billNumber": f"SOD-{uuid.uuid4().hex[:6]}",
-                "subtotalFils": 10000,
-                "vatTotalFils": 500,
-                "totalFils": 10500,
+                "lines": [{"descriptionEn": "Supplies", "quantityMilli": 1000, "unitPriceFils": 10000, "vatTreatment": "SR_5"}],
             },
             headers=headers,
         )
