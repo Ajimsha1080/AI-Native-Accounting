@@ -57,16 +57,20 @@ async def get_dashboard_metrics(
     period_row = (
         await db.execute(
             text(
-                "SELECT period_name, status FROM accounting_periods "
+                "SELECT fiscal_year, period_number, is_hard_locked, is_soft_locked FROM accounting_periods "
                 "WHERE tenant_id = :tid ORDER BY start_date DESC LIMIT 1"
             ),
             {"tid": str(tenant_uuid)},
         )
     ).fetchone()
+    period_name = f"{period_row[0]}-Q{period_row[1]}" if period_row else None
+    period_status = (
+        "LOCKED" if (period_row and period_row[2]) else "SOFT_LOCKED" if (period_row and period_row[3]) else "OPEN"
+    )
 
     return {
         "entityId": str(entity_uuid),
-        "period": period_row[0] if period_row else None,
+        "period": period_name,
         "cash": {
             "totalMinorUnits": str(metrics.get("cashLiquidityFils", 0)),
             "currency": "AED",
@@ -94,8 +98,8 @@ async def get_dashboard_metrics(
             "formBoxStatus": "DRAFT",
         },
         "closeStatus": {
-            "period": period_row[0] if period_row else None,
-            "status": period_row[1] if period_row else "OPEN",
+            "period": period_name,
+            "status": period_status,
         },
         "aiProposals": [],
     }

@@ -332,15 +332,15 @@ async def get_me(
     ).fetchone()
     tenant_row = (
         await db.execute(
-            text("SELECT id, name_en, slug FROM tenants WHERE id = :tid"),
+            text("SELECT id, name, slug FROM tenants WHERE id = :tid"),
             {"tid": tid},
         )
     ).fetchone()
     entity_rows = (
         await db.execute(
             text(
-                "SELECT id, legal_name_en, legal_name_ar, vat_trn, jurisdiction, is_vat_registered "
-                "FROM legal_entities WHERE tenant_id = :tid AND is_active = true ORDER BY legal_name_en"
+                "SELECT id, legal_name_en, legal_name_ar, trn, jurisdiction_type "
+                "FROM legal_entities WHERE tenant_id = :tid ORDER BY legal_name_en"
             ),
             {"tid": tid},
         )
@@ -348,12 +348,16 @@ async def get_me(
     period_row = (
         await db.execute(
             text(
-                "SELECT period_name, status FROM accounting_periods "
+                "SELECT fiscal_year, period_number, is_hard_locked, is_soft_locked FROM accounting_periods "
                 "WHERE tenant_id = :tid ORDER BY start_date DESC LIMIT 1"
             ),
             {"tid": tid},
         )
     ).fetchone()
+    period_name = f"{period_row[0]}-Q{period_row[1]}" if period_row else ""
+    period_status = (
+        "LOCKED" if (period_row and period_row[2]) else "SOFT_LOCKED" if (period_row and period_row[3]) else "OPEN"
+    )
     return {
         "user": {
             "id": str(user_row[0]) if user_row else uid,
@@ -374,12 +378,12 @@ async def get_me(
                 "nameAr": r[2] or r[1],
                 "trn": r[3] or "",
                 "jurisdiction": r[4] or "MAINLAND",
-                "isVatRegistered": bool(r[5]),
+                "isVatRegistered": bool(r[3]),
             }
             for r in entity_rows
         ],
         "currentPeriod": {
-            "name": period_row[0] if period_row else "",
-            "status": period_row[1] if period_row else "OPEN",
+            "name": period_name,
+            "status": period_status,
         },
     }

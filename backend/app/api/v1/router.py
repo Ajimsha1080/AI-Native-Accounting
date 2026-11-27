@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import ai, auth, ledger, operations
+from app.api.v1.endpoints import ai, auth, ledger, operations, saas
 
 api_router = APIRouter()
 
@@ -15,3 +15,6 @@ api_router.include_router(operations.router)
 
 # AI & Statutory RAG Engine
 api_router.include_router(ai.router)
+
+# SaaS Provisioning, Billing, E-Invoicing & Corporate Tax
+api_router.include_router(saas.router)
